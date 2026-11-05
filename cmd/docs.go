@@ -15,15 +15,9 @@ import (
 
 	"github.com/daveshanley/vacuum/tui"
 	"github.com/daveshanley/vacuum/utils"
+	press "github.com/pb33f/doctor/printingpress"
 	ppconfig "github.com/pb33f/doctor/printingpress/config"
 	"github.com/spf13/cobra"
-)
-
-type docsInputMode int
-
-const (
-	docsInputSingle docsInputMode = iota
-	docsInputAggregate
 )
 
 type docsSource struct {
@@ -71,6 +65,7 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().StringVar(&opts.baseURL, "base-url", "", "Base URL to use in generated HTML")
 	cmd.Flags().StringVar(&opts.basePath, "base-path", "", "Base path for resolving local file references")
 	cmd.Flags().StringVar(&opts.buildMode, "build-mode", "", "Aggregate build mode: full, fast, or watch")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "What to build: api, catalog, or docs (default: decide from the input)")
 	cmd.Flags().IntVar(&opts.maxPools, "max-pools", 0, "Aggregate max concurrent render pools")
 	cmd.Flags().IntVar(&opts.workersPerPool, "workers-per-pool", 0, "Aggregate core budget per render pool")
 	cmd.Flags().IntVar(&opts.maxPatternRepeatBudget, "max-pattern-repeat-budget", 0, "Maximum regex repeat budget for generated mock strings")
@@ -130,12 +125,12 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 		return err
 	}
 
-	mode, inputPath, err := detectDocsInputMode(resolvedInput)
+	target, inputPath, err := detectDocsBuildTarget(resolvedInput, opts.mode)
 	if err != nil {
 		return err
 	}
 
-	if mode == docsInputAggregate {
+	if target.Directory {
 		fetchConfig, err := GetFetchConfig(lintFlags)
 		if err != nil {
 			return err
@@ -144,7 +139,7 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 		if err != nil {
 			return err
 		}
-		return runDocsAggregate(inputPath, opts, fileConfig, diagnostics, term)
+		return runDocsAggregate(target, opts, fileConfig, diagnostics, term)
 	}
 
 	source, err := loadDocsSource(inputPath, opts, httpClient)
@@ -207,22 +202,32 @@ func docsHTTPClient(flags *LintFlags) (*http.Client, utils.HTTPClientConfig, err
 	return httpClient, httpClientConfig, nil
 }
 
-func detectDocsInputMode(input string) (docsInputMode, string, error) {
+// detectDocsBuildTarget decides what vacuum docs builds, with the same rules
+// as ppress (printingpress.DetectBuildTarget). For a single-spec build it also
+// returns the local input as an absolute path, and reports a missing file.
+func detectDocsBuildTarget(input, modeValue string) (press.BuildTarget, string, error) {
+	mode, err := press.ParseBuildMode(modeValue)
+	if err != nil {
+		return press.BuildTarget{}, input, err
+	}
+	target, err := press.DetectBuildTarget(input, mode)
+	if err != nil {
+		return press.BuildTarget{}, input, err
+	}
+	if target.Directory {
+		return target, target.Root, nil
+	}
 	if isDocsRemoteInput(input) {
-		return docsInputSingle, input, nil
+		return target, input, nil
 	}
 	absPath, err := filepath.Abs(input)
 	if err != nil {
-		return docsInputSingle, input, fmt.Errorf("resolve input path: %w", err)
+		return target, input, fmt.Errorf("resolve input path: %w", err)
 	}
-	info, err := os.Stat(absPath)
-	if err != nil {
-		return docsInputSingle, absPath, fmt.Errorf("inspect input path: %w", err)
+	if _, err := os.Stat(absPath); err != nil {
+		return target, absPath, fmt.Errorf("inspect input path: %w", err)
 	}
-	if info.IsDir() {
-		return docsInputAggregate, absPath, nil
-	}
-	return docsInputSingle, absPath, nil
+	return target, absPath, nil
 }
 
 func isDocsRemoteInput(raw string) bool {
