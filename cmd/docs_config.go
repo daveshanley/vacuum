@@ -21,6 +21,7 @@ type docsOptions struct {
 	openAPIRuleset                     string
 	asyncAPIRuleset                    string
 	buildMode                          string
+	mode                               string
 	maxPools                           int
 	workersPerPool                     int
 	maxPatternRepeatBudget             int
@@ -61,6 +62,7 @@ func applyDocsConfigToOptions(cmd *cobra.Command, opts *docsOptions, fileConfig 
 	applyDocsStringFlag(cmd, "base-url", &opts.baseURL, fileConfig.BaseURL)
 	applyDocsStringFlag(cmd, "base-path", &opts.basePath, fileConfig.BasePath)
 	applyDocsStringFlag(cmd, "build-mode", &opts.buildMode, fileConfig.Build.Mode)
+	applyDocsStringFlag(cmd, "mode", &opts.mode, fileConfig.Site.Mode)
 	applyDocsIntFlag(cmd, "max-pools", &opts.maxPools, fileConfig.Build.MaxPools)
 	applyDocsIntFlag(cmd, "workers-per-pool", &opts.workersPerPool, fileConfig.Build.WorkersPerPool)
 	applyDocsIntFlag(cmd, "max-pattern-repeat-budget", &opts.maxPatternRepeatBudget, fileConfig.Build.MaxPatternRepeatBudget)

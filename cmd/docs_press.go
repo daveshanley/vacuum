@@ -268,7 +268,8 @@ func docsAllowRemoteReferences(flags *LintFlags) bool {
 	return flags.RemoteFlag
 }
 
-func runDocsAggregate(scanRoot string, opts *docsOptions, fileConfig *ppconfig.File, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+func runDocsAggregate(target press.BuildTarget, opts *docsOptions, fileConfig *ppconfig.File, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+	scanRoot := target.Root
 	buildStart := time.Now()
 	scanStages := 1
 	if diagnostics != nil && diagnostics.enabled {
@@ -282,6 +283,7 @@ func runDocsAggregate(scanRoot string, opts *docsOptions, fileConfig *ppconfig.F
 		return err
 	}
 	cfg := buildDocsAggregateConfig(scanRoot, outputDir, docsAssetMode(opts), opts, fileConfig)
+	applyDocsBuildTarget(cfg, target)
 	if diagnostics != nil {
 		cfg.EntryConfigFingerprint = diagnostics.fingerprint
 	}
@@ -465,6 +467,18 @@ func countDocsCatalogSpecs(catalog *ppmodel.CatalogSite) int {
 	return total
 }
 
+// applyDocsBuildTarget carries what detection decided into the aggregate
+// config: the site kind, and for a spec file with a docs folder, the one spec.
+func applyDocsBuildTarget(cfg *press.AggregatePrintingPressConfig, target press.BuildTarget) {
+	if cfg == nil {
+		return
+	}
+	cfg.SiteKind = target.SiteKind
+	if len(target.Include) > 0 {
+		cfg.Include = append([]string(nil), target.Include...)
+	}
+}
+
 func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsOptions, fileConfig *ppconfig.File) *press.AggregatePrintingPressConfig {
 	catalogTitle := opts.title
 	if override := strings.TrimSpace(opts.catalogTitle); override != "" {
@@ -494,6 +508,7 @@ func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsO
 		return cfg
 	}
 
+	cfg.Brand = fileConfig.SiteBrand()
 	cfg.Include = append([]string(nil), fileConfig.Scan.Include...)
 	cfg.IgnoreRules = append([]string(nil), fileConfig.Scan.IgnoreRules...)
 	cfg.NoiseSegments = append([]string(nil), fileConfig.Grouping.NoiseSegments...)

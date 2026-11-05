@@ -90,25 +90,42 @@ func TestResolveDocsInputRequiresInput(t *testing.T) {
 	assert.ErrorContains(t, err, "--docs-config printing-press.yaml")
 }
 
-func TestDetectDocsInputMode(t *testing.T) {
+func TestDetectDocsBuildTarget(t *testing.T) {
 	dir := t.TempDir()
 	specPath := filepath.Join(dir, "openapi.yaml")
 	require.NoError(t, os.WriteFile(specPath, []byte("openapi: 3.1.0\n"), 0o644))
 
-	mode, path, err := detectDocsInputMode("https://example.com/openapi.yaml")
+	target, path, err := detectDocsBuildTarget("https://example.com/openapi.yaml", "")
 	require.NoError(t, err)
-	assert.Equal(t, docsInputSingle, mode)
+	assert.False(t, target.Directory)
 	assert.Equal(t, "https://example.com/openapi.yaml", path)
 
-	mode, path, err = detectDocsInputMode(dir)
+	target, path, err = detectDocsBuildTarget(dir, "")
 	require.NoError(t, err)
-	assert.Equal(t, docsInputAggregate, mode)
+	assert.True(t, target.Directory)
 	assert.Equal(t, dir, path)
 
-	mode, path, err = detectDocsInputMode(specPath)
+	target, path, err = detectDocsBuildTarget(specPath, "")
 	require.NoError(t, err)
-	assert.Equal(t, docsInputSingle, mode)
+	assert.False(t, target.Directory)
 	assert.Equal(t, specPath, path)
+
+	// A docs folder beside the spec makes it a docs site with that one spec.
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "docs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "docs", "guide.md"), []byte("# Guide\n"), 0o644))
+	target, path, err = detectDocsBuildTarget(specPath, "")
+	require.NoError(t, err)
+	assert.True(t, target.Directory)
+	assert.Equal(t, dir, path)
+	assert.Equal(t, []string{"openapi.yaml"}, target.Include)
+	assert.Equal(t, ppmodel.SiteKindDocs, target.SiteKind)
+
+	_, _, err = detectDocsBuildTarget(filepath.Join(dir, "missing.yaml"), "")
+	assert.ErrorContains(t, err, "inspect input path")
+	_, _, err = detectDocsBuildTarget(dir, "api")
+	assert.ErrorContains(t, err, "needs a specification file")
+	_, _, err = detectDocsBuildTarget(dir, "bogus")
+	assert.ErrorContains(t, err, "unknown build mode")
 }
 
 func TestDocsDiagnosticsFingerprintIncludesRuleContents(t *testing.T) {
