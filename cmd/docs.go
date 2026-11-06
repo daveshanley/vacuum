@@ -64,6 +64,7 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().StringVar(&opts.basePath, "base-path", "", "Base path for resolving local file references")
 	cmd.Flags().StringVar(&opts.buildMode, "build-mode", "", "Aggregate build mode: full, fast, or watch")
 	cmd.Flags().StringVar(&opts.mode, "mode", "", "What to build: api, catalog, or docs (default: decide from the input)")
+	cmd.Flags().StringVar(&opts.siteTheme, "site-theme", "", "Site theme: a built-in theme (pb33f, simple) or a theme folder")
 	cmd.Flags().IntVar(&opts.maxPools, "max-pools", 0, "Aggregate max concurrent render pools")
 	cmd.Flags().IntVar(&opts.workersPerPool, "workers-per-pool", 0, "Aggregate core budget per render pool")
 	cmd.Flags().IntVar(&opts.maxPatternRepeatBudget, "max-pattern-repeat-budget", 0, "Maximum regex repeat budget for generated mock strings")

@@ -118,6 +118,8 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 		IncludeSpec:                        opts.includeSpec,
 		LintResults:                        lintResults,
 		Footer:                             buildDocsFooterConfig(opts),
+		Theme:                              opts.siteTheme,
+		SiteLayouts:                        opts.siteLayouts,
 		MaxPatternRepeatBudget:             opts.maxPatternRepeatBudget,
 		MaxGeneratedStringBytes:            opts.maxGeneratedStringBytes,
 		MaxGeneratedMockBytes:              opts.maxGeneratedMockBytes,
@@ -503,6 +505,8 @@ func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsO
 		DisableSkippedRendering:            opts.disableSkippedRendering,
 		IncludeSpec:                        opts.includeSpec,
 		Footer:                             buildDocsFooterConfig(opts),
+		Theme:                              opts.siteTheme,
+		SiteLayouts:                        opts.siteLayouts,
 	}
 	if fileConfig == nil {
 		return cfg
