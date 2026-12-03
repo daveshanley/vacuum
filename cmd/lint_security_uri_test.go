@@ -83,3 +83,43 @@ components:
 		})
 	}
 }
+
+func TestLintSecurityURI_RequireLoadedDocuments(t *testing.T) {
+	const spec = `openapi: 3.2.0
+$self: https://example.test/api.yaml
+info:
+  title: External security
+  description: Security requirement references a separate document.
+  version: '1'
+security:
+  - 'https://example.test/security.yaml#/components/securitySchemes/ApiKey': []
+paths: {}
+`
+	const strictRules = `extends: [[spectral:oas, recommended]]
+rules:
+  oas3-operation-security-defined:
+    given: $
+    resolved: true
+    severity: error
+    then:
+      function: oasOpSecurityDefined
+      functionOptions:
+        requireLoadedDocuments: true
+`
+	dir := t.TempDir()
+	input := filepath.Join(dir, "api.yaml")
+	rules := filepath.Join(dir, "strict.yaml")
+	require.NoError(t, os.WriteFile(input, []byte(spec), 0600))
+	require.NoError(t, os.WriteFile(rules, []byte(strictRules), 0600))
+
+	_, _, err := exportCommand(t, "lint", input, "--format", "json", "--fail-severity", "error")
+	require.NoError(t, err)
+	out, _, err := exportCommand(t, "lint", input, "--format", "json", "--errors", "--fail-severity", "error", "--ruleset", rules)
+	var exitErr *ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.Equal(t, ExitCodeViolations, exitErr.Code)
+	var diagnostics []vacuumreport.Diagnostic
+	require.NoError(t, json.Unmarshal([]byte(out), &diagnostics))
+	require.Len(t, diagnostics, 1)
+	require.Equal(t, "oas3-operation-security-defined", diagnostics[0].Code)
+}
