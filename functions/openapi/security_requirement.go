@@ -73,11 +73,10 @@ func securitySchemePointer(fragment string) string {
 }
 
 // externalSecuritySchemeDefined only searches documents already admitted to the
-// rolodex. A security key cannot load a file or bypass reference access controls,
-// so a scheme in a document that was never loaded cannot be judged and is accepted.
-// Only a loaded document that lacks the scheme proves the requirement wrong.
+// rolodex. Requirements in unloaded documents are accepted unless requireLoaded
+// is set by a caller that supplies a complete set of documents.
 func externalSecuritySchemeDefined(name string, documentURI *url.URL, root *index.SpecIndex,
-	securityByIndex map[*index.SpecIndex]map[string]*index.Reference) bool {
+	securityByIndex map[*index.SpecIndex]map[string]*index.Reference, requireLoaded bool) bool {
 	if documentURI == nil || strings.HasPrefix(name, "#") {
 		return false
 	}
@@ -120,7 +119,7 @@ func externalSecuritySchemeDefined(name string, documentURI *url.URL, root *inde
 			}
 		}
 	}
-	return !loaded
+	return !loaded && !requireLoaded
 }
 
 // securityDocumentURI establishes the source document's identity without I/O.
