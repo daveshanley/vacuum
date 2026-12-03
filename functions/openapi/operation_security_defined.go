@@ -26,6 +26,10 @@ func (osd OperationSecurityDefined) GetCategory() string {
 func (osd OperationSecurityDefined) GetSchema() model.RuleFunctionSchema {
 	return model.RuleFunctionSchema{
 		Name: "oasOpSecurityDefined",
+		Properties: []model.RuleFunctionProperty{
+			{Name: "schemesPath", Description: "Security schemes path supplied by the built-in ruleset"},
+			{Name: "requireLoadedDocuments", Description: "Report security scheme URI targets outside the loaded document set"},
+		},
 	}
 }
 
@@ -37,6 +41,7 @@ func (osd OperationSecurityDefined) RunRule(nodes []*yaml.Node, context model.Ru
 	}
 
 	var results []model.RuleFunctionResult
+	requireLoaded := context.GetOptionsStringMap()["requireLoadedDocuments"] == "true"
 
 	paths := context.Index.GetAllPaths()
 	securityByIndex := map[*index.SpecIndex]map[string]*index.Reference{
@@ -54,7 +59,7 @@ func (osd OperationSecurityDefined) RunRule(nodes []*yaml.Node, context model.Ru
 				basePath := fmt.Sprintf("$.paths['%s'].%s", path, method)
 
 				results = osd.checkSecurityNode(securityNode, securityByIndex, results,
-					basePath, context)
+					basePath, context, requireLoaded)
 			}
 		}
 	}
@@ -65,7 +70,7 @@ func (osd OperationSecurityDefined) RunRule(nodes []*yaml.Node, context model.Ru
 		basePath := "$"
 
 		results = osd.checkSecurityNode(rootSecurity, securityByIndex, results,
-			basePath, context)
+			basePath, context, requireLoaded)
 	}
 
 	return results
@@ -74,7 +79,7 @@ func (osd OperationSecurityDefined) RunRule(nodes []*yaml.Node, context model.Ru
 func (osd OperationSecurityDefined) checkSecurityNode(securityNode *yaml.Node,
 	securityByIndex map[*index.SpecIndex]map[string]*index.Reference, results []model.RuleFunctionResult,
 	basePath string,
-	context model.RuleFunctionContext) []model.RuleFunctionResult {
+	context model.RuleFunctionContext, requireLoaded bool) []model.RuleFunctionResult {
 
 	allowURI := allowsSecuritySchemeURI(context)
 	securityDefinitions := securityByIndex[context.Index]
@@ -110,7 +115,7 @@ func (osd OperationSecurityDefined) checkSecurityNode(securityNode *yaml.Node,
 				}
 
 				if securitySchemeKey(name.Value, securityDefinitions, localDefinitions, allowURI, documentURI) == "" &&
-					!(allowURI && externalSecuritySchemeDefined(name.Value, documentURI, context.Index, securityByIndex)) {
+					!(allowURI && externalSecuritySchemeDefined(name.Value, documentURI, context.Index, securityByIndex, requireLoaded)) {
 
 					results = append(results, model.RuleFunctionResult{
 						Message: fmt.Sprintf("Security definition points a non-existent "+

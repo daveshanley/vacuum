@@ -215,7 +215,7 @@ components:
 	require.NoError(t, yaml.Unmarshal(spec, &unowned))
 	ctx := model.RuleFunctionContext{Index: rootIndex, SpecInfo: info}
 	definitions := map[*index.SpecIndex]map[string]*index.Reference{rootIndex: rootIndex.GetAllSecuritySchemes()}
-	results := (OperationSecurityDefined{}).checkSecurityNode(unowned.Content[0].Content[3], definitions, nil, "$", ctx)
+	results := (OperationSecurityDefined{}).checkSecurityNode(unowned.Content[0].Content[3], definitions, nil, "$", ctx, false)
 	require.Len(t, results, 1)
 	require.Equal(t, "#/components/securitySchemes/ApiKey", results[0].StartNode.Value)
 }
