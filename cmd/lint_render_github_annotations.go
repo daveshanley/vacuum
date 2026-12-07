@@ -132,7 +132,11 @@ func writeGitHubAnnotations(w io.Writer, results []*model.RuleFunctionResult, fi
 			continue
 		}
 
-		level := severityToGitHubLevel(r.RuleSeverity)
+		severity := r.RuleSeverity
+		if severity == "" && r.Rule != nil {
+			severity = r.Rule.Severity
+		}
+		level := severityToGitHubLevel(severity)
 
 		title := r.RuleId
 		if title == "" && r.Rule != nil {

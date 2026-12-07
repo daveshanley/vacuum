@@ -411,6 +411,49 @@ paths:
 	assert.NotContains(t, output, "violations")
 }
 
+func TestGetLintCommand_GitHubAnnotations_BrokenRefIsError(t *testing.T) {
+	specPath := filepath.Join(t.TempDir(), "openapi.yaml")
+	writeTestFile(t, specPath, `
+openapi: 3.1.1
+info:
+  title: Example API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Missing"
+`)
+
+	cmd := GetLintCommand()
+	registerPersistentFlags(cmd)
+	cmd.SetOut(bytes.NewBuffer(nil))
+	cmd.SetErr(bytes.NewBuffer(nil))
+	cmd.SetArgs([]string{"--github-annotations", "--no-style", "--fail-severity", "error", specPath})
+
+	var err error
+	stdout, _ := captureOSStreams(t, func() {
+		err = cmd.Execute()
+	})
+
+	require.Error(t, err)
+	var resolving []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.Contains(line, "title=resolving-references,") {
+			resolving = append(resolving, line)
+		}
+	}
+	require.NotEmpty(t, resolving, stdout)
+	for _, line := range resolving {
+		assert.True(t, strings.HasPrefix(line, "::error "), line)
+	}
+}
+
 func TestGetLintCommand_GitHubAnnotations_SingleFileLoadErrorEmitsAnnotation(t *testing.T) {
 	missingSpec := filepath.Join(t.TempDir(), "missing.yaml")
 
