@@ -95,6 +95,26 @@ func TestRenderGitHubAnnotations_SeverityMapping(t *testing.T) {
 	assert.Contains(t, lines[3], "::notice ")
 }
 
+func TestRenderGitHubAnnotations_SeverityFallsBackToRule(t *testing.T) {
+	results := []*model.RuleFunctionResult{
+		{Rule: &model.Rule{Id: "rule-error", Severity: model.SeverityError}, RuleId: "rule-error", Message: "e"},
+		{Rule: &model.Rule{Id: "rule-warn", Severity: model.SeverityWarn}, RuleId: "rule-warn", Message: "w"},
+		{Rule: &model.Rule{Id: "rule-info", Severity: model.SeverityInfo}, RuleId: "rule-info", Message: "i"},
+		{RuleSeverity: model.SeverityWarn, Rule: &model.Rule{Id: "rule-override", Severity: model.SeverityError}, RuleId: "rule-override", Message: "o"},
+	}
+
+	out := captureAnnotationsOutput(t, func() {
+		RenderGitHubAnnotations(results, "spec.yaml")
+	})
+
+	lines := strings.Split(out, "\n")
+	require.Len(t, lines, 4)
+	assert.True(t, strings.HasPrefix(lines[0], "::error "), lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], "::warning "), lines[1])
+	assert.True(t, strings.HasPrefix(lines[2], "::notice "), lines[2])
+	assert.True(t, strings.HasPrefix(lines[3], "::warning "), lines[3])
+}
+
 func TestRenderGitHubAnnotations_LineColTitle(t *testing.T) {
 	results := []*model.RuleFunctionResult{
 		{
