@@ -1397,20 +1397,24 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 	if indexResolved != nil {
 		for _, er := range indexResolved.GetReferenceIndexErrors() {
 			var idxError *index.IndexingError
-			errors.As(er, &idxError)
-			if opts.Contract == model.OpenLintV1Draft && idxError.Node != nil && referenceDiagnostics[[2]int{idxError.Node.Line, idxError.Node.Column}] {
+			isIndexingError := errors.As(er, &idxError)
+			if isIndexingError && opts.Contract == model.OpenLintV1Draft && idxError.Node != nil && referenceDiagnostics[[2]int{idxError.Node.Line, idxError.Node.Column}] {
 				continue
 			}
 			if IsJSONSchemaFormat(execution.SpecFormat) && schemautil.IsDynamicScopeIndexingError(idxError) {
 				continue
 			}
 			res := model.RuleFunctionResult{
-				RuleId:    resolvingRule.Id,
-				Rule:      resolvingRule,
-				StartNode: idxError.Node,
-				EndNode:   vacuumUtils.BuildEndNode(idxError.KeyNode),
-				Message:   idxError.Error(),
-				Path:      idxError.Path,
+				RuleId:  resolvingRule.Id,
+				Rule:    resolvingRule,
+				Message: er.Error(),
+			}
+			// not every reference index error is an *index.IndexingError (path item cycles, for one)
+			if isIndexingError {
+				res.StartNode = idxError.Node
+				res.EndNode = vacuumUtils.BuildEndNode(idxError.KeyNode)
+				res.Message = idxError.Error()
+				res.Path = idxError.Path
 			}
 			if res.StartNode == nil {
 				res.StartNode = utils.CreateStringNode("")
