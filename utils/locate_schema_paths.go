@@ -9,6 +9,8 @@ import (
 	"github.com/daveshanley/vacuum/model"
 	"github.com/pb33f/doctor/model/high/v3"
 	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/libopenapi/datamodel/high"
+	"github.com/pb33f/libopenapi/datamodel/low"
 	"github.com/pb33f/libopenapi/index"
 )
 
@@ -61,7 +63,11 @@ func LocateSchemaPropertyPaths(
 			lookupCompleted = true
 		}
 		if err == nil && locatedObjects != nil && len(locatedObjects) > 0 {
+			ownRoot := schemaRootForOwnNodes(schema, keyNode, valueNode)
 			for _, obj := range locatedObjects {
+				if ownRoot != nil && modelRootNode(obj) != ownRoot {
+					continue
+				}
 				locatedPaths = append(locatedPaths, obj.GenerateJSONPath())
 			}
 		}
@@ -310,4 +316,46 @@ func resultPathHasPrefix(path, prefix string) bool {
 	}
 	next := path[len(prefix)]
 	return next == '.' || next == '['
+}
+
+// schemaRootForOwnNodes returns the root mapping of schema when key and value are schema's own nodes: its key and
+// value, or a field of its mapping. Only models built from that mapping are locations of schema then. doctor indexes
+// models by line number and does not index a model reached through a $ref, so without this check a lookup can return
+// a model from another file that sits on the same line. It returns nil when the nodes belong to something else.
+func schemaRootForOwnNodes(schema *v3.Schema, key, value *yaml.Node) *yaml.Node {
+	if schema == nil || schema.Value == nil || schema.Value.GoLow() == nil || key == nil {
+		return nil
+	}
+	root := schema.Value.GoLow().RootNode
+	if root == nil {
+		return nil
+	}
+	if key == schema.GetKeyNode() && value == schema.GetValueNode() {
+		return root
+	}
+	if root.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i] == key && (value == key || root.Content[i+1] == value) {
+				return root
+			}
+		}
+	}
+	return nil
+}
+
+// modelRootNode returns the root node of the low-level model behind a located doctor model, or nil.
+func modelRootNode(model v3.Foundational) *yaml.Node {
+	valued, ok := model.(v3.HasValue)
+	if !ok {
+		return nil
+	}
+	goesLow, ok := valued.GetValue().(high.GoesLowUntyped)
+	if !ok {
+		return nil
+	}
+	rooted, ok := goesLow.GoLowUntyped().(low.HasRootNode)
+	if !ok {
+		return nil
+	}
+	return rooted.GetRootNode()
 }

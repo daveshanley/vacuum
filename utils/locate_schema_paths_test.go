@@ -318,18 +318,22 @@ components:
 	built, err := document.BuildV3Model()
 	require.NoError(t, err)
 	doctor := drModel.NewDrDocument(built)
-	var owner *v3.Schema
+	var owner, person *v3.Schema
 	for _, schema := range doctor.Schemas {
-		if schema.GenerateJSONPath() == "$.components.schemas['Envelope'].properties['owner']" {
+		switch schema.GenerateJSONPath() {
+		case "$.components.schemas['Envelope'].properties['owner']":
 			owner = schema
-			break
+		case "$.components.schemas['Person']":
+			person = schema
 		}
 	}
 	require.NotNil(t, owner)
-	low := owner.Value.GoLow()
+	require.NotNil(t, person)
+	// The same schema is looked up by two node pairs that locate different models, so each pair needs its own entry.
+	propertyKey, propertyValue := person.GetKeyNode(), person.GetValueNode()
 	uncached := model.RuleFunctionContext{DrDocument: doctor, Index: built.Index}
 	_, schemaPaths := LocateSchemaPropertyPaths(uncached, owner, owner.GetKeyNode(), owner.GetValueNode())
-	_, propertyPaths := LocateSchemaPropertyPaths(uncached, owner, low.AnyOf.KeyNode, low.AnyOf.KeyNode)
+	_, propertyPaths := LocateSchemaPropertyPaths(uncached, owner, propertyKey, propertyValue)
 	require.NotEqual(t, schemaPaths, propertyPaths, "fixture must exercise distinct model lookups")
 	for _, schemaFirst := range []bool{true, false} {
 		cached := uncached
@@ -338,10 +342,10 @@ components:
 			if schemaFirst {
 				_, got := LocateSchemaPropertyPaths(cached, owner, owner.GetKeyNode(), owner.GetValueNode())
 				assert.Equal(t, schemaPaths, got)
-				_, got = LocateSchemaPropertyPaths(cached, owner, low.AnyOf.KeyNode, low.AnyOf.KeyNode)
+				_, got = LocateSchemaPropertyPaths(cached, owner, propertyKey, propertyValue)
 				assert.Equal(t, propertyPaths, got)
 			} else {
-				_, got := LocateSchemaPropertyPaths(cached, owner, low.AnyOf.KeyNode, low.AnyOf.KeyNode)
+				_, got := LocateSchemaPropertyPaths(cached, owner, propertyKey, propertyValue)
 				assert.Equal(t, propertyPaths, got)
 				_, got = LocateSchemaPropertyPaths(cached, owner, owner.GetKeyNode(), owner.GetValueNode())
 				assert.Equal(t, schemaPaths, got)
