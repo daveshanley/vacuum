@@ -83,28 +83,41 @@ func populateResultOrigins(
 		cacheRolodex = resolvedRolodex
 	}
 	nodeOwnerCache := buildNodeOwnerCache(cacheRolodex)
+	// Rules on the resolved document report nodes from the resolved parse, which the cache above does not hold.
+	// Built only when such a node appears.
+	var resolvedOwners map[*yaml.Node]*index.SpecIndex
 	fallbackOrigins := make(map[*yaml.Node]*index.NodeOrigin)
 	rootPath := ""
 	if rootIdx := resolvedRolodex.GetRootIndex(); rootIdx != nil {
 		rootPath = rootIdx.GetSpecAbsolutePath()
+	}
+	ownedOrigin := func(node *yaml.Node, ownerIdx *index.SpecIndex) *index.NodeOrigin {
+		absLoc := ownerIdx.GetSpecAbsolutePath()
+		if rootPath != "" && absLoc == rootPath {
+			absLoc = specFileName
+		}
+		return &index.NodeOrigin{
+			Node:             node,
+			Line:             node.Line,
+			Column:           node.Column,
+			AbsoluteLocation: absLoc,
+			Index:            ownerIdx,
+		}
 	}
 	for i := range results {
 		if results[i].Origin != nil || results[i].StartNode == nil {
 			continue
 		}
 		var origin *index.NodeOrigin
-		if ownerIdx, ok := nodeOwnerCache[results[i].StartNode]; ok {
-			absLoc := ownerIdx.GetSpecAbsolutePath()
-			if rootPath != "" && absLoc == rootPath {
-				absLoc = specFileName
+		ownerIdx, owned := nodeOwnerCache[results[i].StartNode]
+		if !owned && cacheRolodex != resolvedRolodex {
+			if resolvedOwners == nil {
+				resolvedOwners = buildNodePositionOwners(resolvedRolodex)
 			}
-			origin = &index.NodeOrigin{
-				Node:             results[i].StartNode,
-				Line:             results[i].StartNode.Line,
-				Column:           results[i].StartNode.Column,
-				AbsoluteLocation: absLoc,
-				Index:            ownerIdx,
-			}
+			ownerIdx, owned = resolvedOwners[results[i].StartNode]
+		}
+		if owned {
+			origin = ownedOrigin(results[i].StartNode, ownerIdx)
 		} else {
 			// Root-level JS findings can share a node absent from the owner cache.
 			// Cache misses too, so each distinct node is looked up only once here.
@@ -126,6 +139,30 @@ func populateResultOrigins(
 			results[i].Origin = origin
 		}
 	}
+}
+
+// buildNodePositionOwners maps each node that an index stored at its own line and column to that index. Each file
+// is parsed on its own, so a pointer is stored by one index only. It does not follow child content: after resolution
+// a file's tree also reaches nodes of other files. A search by line, column and content cannot tell two files apart
+// when both have an equal node at the same position, such as `responses:` at the start of a line.
+func buildNodePositionOwners(rolodex *index.Rolodex) map[*yaml.Node]*index.SpecIndex {
+	owners := make(map[*yaml.Node]*index.SpecIndex)
+	add := func(idx *index.SpecIndex) {
+		for _, colMap := range idx.GetNodeMap() {
+			for _, node := range colMap {
+				if _, ok := owners[node]; !ok {
+					owners[node] = idx
+				}
+			}
+		}
+	}
+	for _, idx := range rolodex.GetIndexes() {
+		add(idx)
+	}
+	if rootIdx := rolodex.GetRootIndex(); rootIdx != nil {
+		add(rootIdx)
+	}
+	return owners
 }
 
 func finalizeResultPaths(
