@@ -164,8 +164,8 @@ func (l Length) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) [
 							arr.AddRuleFunctionResult(v3.ConvertRuleResult(&res))
 						}
 					}
-					continue
 				}
+				continue
 			}
 
 			if minVal > 0 && valueCheck < minVal {
