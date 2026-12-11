@@ -92,9 +92,40 @@ var paramRegex = regexp.MustCompile(`(\w+)\['([\w{}/:_-]+)'`)
 var indexRegex = regexp.MustCompile(`(\w+)\[(\d+)]`)
 
 // GenerateSpectralReport will return a Spectral compatible report structure, easily serializable
+// appendSpectralPathSegment appends one dot-separated JSONPath segment to path, splitting `name['key']` and `name[0]`
+// into two segments. Most segments have no bracket, so the regular expressions only run when they can match:
+// paramRegex needs "['" and indexRegex needs '[' followed by a digit.
+func appendSpectralPathSegment(path []string, segment string) []string {
+	bracket := strings.IndexByte(segment, '[')
+	if bracket < 0 {
+		return append(path, segment)
+	}
+	if strings.Contains(segment[bracket:], "['") {
+		if p := paramRegex.FindStringSubmatch(segment); len(p) == 3 {
+			return append(path, p[1], p[2])
+		}
+	}
+	if hasIndexBracket(segment[bracket:]) {
+		if i := indexRegex.FindStringSubmatch(segment); len(i) == 3 {
+			return append(path, i[1], i[2])
+		}
+	}
+	return append(path, segment)
+}
+
+// hasIndexBracket reports whether s contains '[' followed by an ASCII digit.
+func hasIndexBracket(s string) bool {
+	for k := 0; k+1 < len(s); k++ {
+		if s[k] == '[' && s[k+1] >= '0' && s[k+1] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func (rr *RuleResultSet) GenerateSpectralReport(source string) []reports.SpectralReport {
 
-	report := make([]reports.SpectralReport, 0)
+	report := make([]reports.SpectralReport, 0, len(rr.Results))
 	for _, result := range rr.Results {
 
 		sev := 1
@@ -169,18 +200,7 @@ func (rr *RuleResultSet) GenerateSpectralReport(source string) []reports.Spectra
 			for _, pItem := range pathArr {
 				if pItem != "$" {
 
-					p := paramRegex.FindStringSubmatch(pItem)
-					i := indexRegex.FindStringSubmatch(pItem)
-					if len(p) == 3 {
-						path = append(path, p[1], p[2])
-						continue
-					}
-					if len(i) == 3 {
-						path = append(path, i[1], i[2])
-						continue
-					}
-
-					path = append(path, pItem)
+					path = appendSpectralPathSegment(path, pItem)
 				}
 			}
 
