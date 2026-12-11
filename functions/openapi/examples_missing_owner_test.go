@@ -84,22 +84,25 @@ paths:
 	assert.Same(t, m.Index, mediaType.Origin.Index)
 }
 
-func TestOwnedOrigin_FallsBackToTheOwnerFile(t *testing.T) {
+func TestOwnedOrigin_OnlyForNodesTheOwnerParsed(t *testing.T) {
 	document, err := libopenapi.NewDocument([]byte("openapi: 3.1.0\ninfo:\n  title: t\n  version: 1.0.0\n"))
 	require.NoError(t, err)
 	m, errs := document.BuildV3Model()
 	require.NoError(t, errs)
 	owner := m.Index
 
-	node := &yaml.Node{Kind: yaml.ScalarNode, Value: "elsewhere", Line: 900, Column: 7}
 	assert.Nil(t, ownedOrigin(nil, owner))
-	assert.Nil(t, ownedOrigin(node, nil))
+	assert.Nil(t, ownedOrigin(m.Model.Info.GoLow().KeyNode, nil))
+	foreign := &yaml.Node{Kind: yaml.ScalarNode, Value: "info", Line: 2, Column: 1}
+	assert.Nil(t, ownedOrigin(foreign, owner), "an equal node from another parse is not owned")
 
-	origin := ownedOrigin(node, owner)
+	key := m.Model.Info.GoLow().KeyNode
+	origin := ownedOrigin(key, owner)
 	require.NotNil(t, origin)
-	assert.Same(t, node, origin.Node)
-	assert.Equal(t, 900, origin.Line)
-	assert.Equal(t, 7, origin.Column)
+	stored, _ := owner.GetNode(key.Line, key.Column)
+	assert.Same(t, stored, origin.Node)
+	assert.Equal(t, key.Line, origin.Line)
+	assert.Equal(t, key.Column, origin.Column)
 	assert.Equal(t, owner.GetSpecAbsolutePath(), origin.AbsoluteLocation)
 	assert.Same(t, owner, origin.Index)
 }
