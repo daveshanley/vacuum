@@ -4,6 +4,7 @@
 package motor
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -137,12 +138,28 @@ func TestExamplesMissing_IdenticalInlinePropertiesKeepTheirFiles(t *testing.T) {
 }
 
 // A rule on the resolved document reports nodes from the resolved parse. Two operation files with `responses:` at
-// the same line and column must each keep their own file.
+// the same line and column must each keep their own file. When `responses:` is the first key of the file, the index
+// stores the enclosing mapping at that position, not the key.
 func TestResolvedRuleFindingsKeepTheirFiles(t *testing.T) {
-	dir := t.TempDir()
-	operation := func(id string) string {
-		return "operationId: " + id + "\nresponses:\n  '400':\n    description: bad\n"
+	for _, variant := range []struct {
+		name      string
+		operation func(id string) string
+	}{
+		{name: "responses after operationId", operation: func(id string) string {
+			return "operationId: " + id + "\nresponses:\n  '400':\n    description: bad\n"
+		}},
+		{name: "responses first", operation: func(id string) string {
+			return "responses:\n  '400':\n    description: bad\noperationId: " + id + "\n"
+		}},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			assertResolvedFindingsKeepTheirFiles(t, variant.operation)
+		})
 	}
+}
+
+func assertResolvedFindingsKeepTheirFiles(t *testing.T, operation func(id string) string) {
+	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "first.yaml"), []byte(operation("first")), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "second.yaml"), []byte(operation("second")), 0o644))
 	specPath := filepath.Join(dir, "openapi.yaml")
@@ -172,4 +189,60 @@ func TestResolvedRuleFindingsKeepTheirFiles(t *testing.T) {
 			"$.paths['/second'].get.responses -> second.yaml",
 		}, got, "iteration %d", i)
 	}
+}
+
+// OpenAPI 3.2 allows a media type to be a $ref. The finding starts at the media type key, which is written in the
+// root file, not in the file that holds the referenced mapping. Both media type branches are covered: a schema
+// without properties, and a schema whose property has no example.
+func TestExamplesMissing_ReferencedMediaTypeKeyStaysInRootFile(t *testing.T) {
+	dir := t.TempDir()
+	pad := strings.Repeat("# padding\n", 11)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "media.yml"),
+		[]byte(pad+"schema:\n  type: object\n  description: plain\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "props.yml"),
+		[]byte(pad+"schema:\n  type: object\n  properties:\n    name:\n      type: string\n"), 0o644))
+	specPath := filepath.Join(dir, "root.yml")
+	specBytes := []byte(`openapi: 3.2.0
+info:
+  title: media refs
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              $ref: media.yml
+          description: ok
+        '201':
+          content:
+            application/xml:
+              $ref: props.yml
+          description: ok
+`)
+	require.NoError(t, os.WriteFile(specPath, specBytes, 0o644))
+
+	rule := rulesets.GetOAS3ExamplesMissingRule()
+	ruleSet := &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}
+	results := ApplyRulesToRuleSet(&RuleSetExecution{
+		RuleSet: ruleSet, Spec: specBytes, SpecFileName: specPath, Base: dir,
+		AllowLookup: true, NodeLookupTimeout: 5 * time.Second, SilenceLogs: true,
+	})
+	require.Empty(t, results.Errors)
+
+	var got []string
+	for _, result := range results.Results {
+		if !strings.HasPrefix(result.Message, "media type is missing") {
+			continue
+		}
+		require.NotNil(t, result.Origin, result.Path)
+		got = append(got, fmt.Sprintf("%s -> %s:%d", result.Path, filepath.Base(result.Origin.AbsoluteLocation),
+			result.Origin.Line))
+	}
+	sort.Strings(got)
+	assert.Equal(t, []string{
+		"$.paths['/pets'].get.responses['200'].content['application/json'] -> root.yml:11",
+		"$.paths['/pets'].get.responses['201'].content['application/xml'] -> props.yml:12",
+	}, got)
 }
