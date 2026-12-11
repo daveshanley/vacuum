@@ -30,6 +30,7 @@ import (
 	arazzo_context "github.com/daveshanley/vacuum/arazzo"
 	asyncapi_context "github.com/daveshanley/vacuum/asyncapi"
 	"github.com/daveshanley/vacuum/functions"
+	openapi_functions "github.com/daveshanley/vacuum/functions/openapi"
 	schemautil "github.com/daveshanley/vacuum/jsonschema"
 	"github.com/daveshanley/vacuum/model"
 	"github.com/daveshanley/vacuum/rulesets"
@@ -809,6 +810,8 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 
 	var specInfo *datamodel.SpecInfo
 	var specInfoUnresolved *datamodel.SpecInfo
+	// V3 models built while the other document was still parsing; see prebuildV3Model.
+	var resolvedV3, unresolvedV3 prebuiltV3Model
 	if openLintSource != nil {
 		specInfoUnresolved = openLintSource
 		// Resolution mutates nodes, so keep an independent graph. Clone the
@@ -824,16 +827,26 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		var builtResolvedDoc libopenapi.Document
 		var builtUnresolvedDoc libopenapi.Document
 
+		// Building a model reads referenced files. A supplied RolodexFS is shared by both documents and may not be
+		// safe for concurrent use, so with one the models are built one after the other, as before.
+		prebuild := execution.RolodexFS == nil
+
 		wg := conc.WaitGroup{}
 
 		wg.Go(func() {
 			builtResolvedDoc, resolvedErr = libopenapi.NewDocumentWithConfiguration(execution.Spec, docConfigResolved)
+			if resolvedErr == nil && prebuild {
+				resolvedV3 = prebuildV3Model(builtResolvedDoc, execution.SpecFormat, control)
+			}
 		})
 
 		wg.Go(func() {
 			dc := docConfigUnresolved
 			dc.SkipCircularReferenceCheck = false
 			builtUnresolvedDoc, unresolvedErr = libopenapi.NewDocumentWithConfiguration(execution.Spec, &dc)
+			if unresolvedErr == nil && prebuild {
+				unresolvedV3 = prebuildV3Model(builtUnresolvedDoc, execution.SpecFormat, control)
+			}
 		})
 		wg.Wait()
 
@@ -851,6 +864,10 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		specInfoUnresolved = docUnresolved.GetSpecInfo()
 		applySpecFormatOverride(specInfo, specInfoUnresolved, execution.SpecFormat)
 		indexConfig.SpecInfo = specInfo
+		if !opts.ResolveAllRefs && !opts.NestedRefsDocContext && ruleSetUsesFunction(execution.RuleSet, "oasDocumentSchema") {
+			// rules read the unresolved document's JSON view; build it while the models are built.
+			go openapi_functions.PrepareDocumentSchemaValidation(specInfoUnresolved)
+		}
 
 	} else {
 
@@ -1054,7 +1071,11 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 			now = time.Now()
 			var mod *libopenapi.DocumentModel[v3.Document]
 
-			_, resolvedModelErrors = docResolved.BuildV3Model()
+			if resolvedV3.built {
+				resolvedModelErrors = resolvedV3.errs
+			} else {
+				_, resolvedModelErrors = docResolved.BuildV3Model()
+			}
 
 			rolodexResolved = docResolved.GetRolodex()
 			if cancelled := cancelledPreparation(); cancelled != nil {
@@ -1066,7 +1087,11 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 
 			now = time.Now()
 			var errs error
-			mod, errs = docUnresolved.BuildV3Model()
+			if unresolvedV3.built {
+				mod, errs = unresolvedV3.model, unresolvedV3.errs
+			} else {
+				mod, errs = docUnresolved.BuildV3Model()
+			}
 			if mod != nil {
 				v3DocumentModel = &mod.Model
 			} else {
@@ -1669,6 +1694,53 @@ func rolodexMetrics(rolodex *index.Rolodex) (int, int64) {
 		return 0, 0
 	}
 	return rolodex.RolodexTotalFiles(), rolodex.RolodexFileSize()
+}
+
+// prebuiltV3Model is a V3 model built right after parsing, so the resolved and unresolved models build at the same
+// time. BuildV3Model returns a cached model with no errors on a second call, so the errors of the first call are kept.
+type prebuiltV3Model struct {
+	model *libopenapi.DocumentModel[v3.Document]
+	errs  error
+	built bool
+}
+
+// prebuildV3Model builds doc's V3 model when the later model step would build exactly that: an OpenAPI 3 document
+// with no format override, since an override changes the format that BuildV3Model checks.
+func prebuildV3Model(doc libopenapi.Document, specFormat string, control *executionControl) prebuiltV3Model {
+	if doc == nil || specFormat != "" || !strings.HasPrefix(doc.GetVersion(), "3") || control.Err() != nil {
+		return prebuiltV3Model{}
+	}
+	model, errs := doc.BuildV3Model()
+	return prebuiltV3Model{model: model, errs: errs, built: true}
+}
+
+// ruleSetUsesFunction reports whether a rule in rs runs the function called name, reading each rule's actions the
+// way runRule does.
+func ruleSetUsesFunction(rs *rulesets.RuleSet, name string) bool {
+	if rs == nil {
+		return false
+	}
+	for _, rule := range rs.Rules {
+		if rule == nil {
+			continue
+		}
+		var action model.RuleAction
+		if mapstructure.Decode(rule.Then, &action) == nil {
+			if action.Function == name {
+				return true
+			}
+			continue
+		}
+		var actions []model.RuleAction
+		if mapstructure.Decode(rule.Then, &actions) == nil {
+			for _, a := range actions {
+				if a.Function == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func applySpecFormatOverride(specInfo, specInfoUnresolved *datamodel.SpecInfo, override string) {
