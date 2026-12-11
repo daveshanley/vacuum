@@ -44,9 +44,14 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 	// create a string buffer for caching seen schemas
 	var buf strings.Builder
 
-	buildResult := func(message, path string, node, valueNode *yaml.Node, component v3.AcceptsRuleResults, repairOnly bool) model.RuleFunctionResult {
+	// owner is the index of the model object whose own mapping holds node, or nil when that is not known.
+	buildResult := func(message, path string, node, valueNode *yaml.Node, owner *index.SpecIndex,
+		component v3.AcceptsRuleResults, repairOnly bool) model.RuleFunctionResult {
 
-		origin := context.Document.GetRolodex().FindNodeOriginWithValue(node, valueNode, nil, "")
+		origin := ownedOrigin(node, owner)
+		if origin == nil {
+			origin = context.Document.GetRolodex().FindNodeOriginWithValue(node, valueNode, nil, "")
+		}
 		if origin == nil {
 			origin = context.Document.GetRolodex().FindNodeOrigin(valueNode)
 		}
@@ -139,7 +144,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 				results = append(results,
 					buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message, "parameter is missing `examples` or `example`"),
 						p.GenerateJSONPath(),
-						n, p.GetValueNode(), p, false))
+						n, p.GetValueNode(), nil, p, false))
 			} else {
 				// add to seen elements, so when checking schemas we can mark them as good.
 				buf.WriteString(fmt.Sprintf("%s:%d:%d", p.Value.GoLow().GetIndex().GetSpecAbsolutePath(),
@@ -198,7 +203,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 				results = append(results,
 					buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message, "header is missing `examples` or `example`"),
 						h.GenerateJSONPath(),
-						n, h.GetValueNode(), h, false))
+						n, h.GetValueNode(), nil, h, false))
 			} else {
 				buf.WriteString(fmt.Sprintf("%s:%d:%d", h.Value.GoLow().GetIndex().GetSpecAbsolutePath(),
 					h.Value.GoLow().KeyNode.Line, h.Value.GoLow().KeyNode.Column))
@@ -260,7 +265,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 						locatedPath, allPaths := vacuumUtils.LocateSchemaPropertyPaths(context, prop, keyNode, valueNode)
 						result := buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message,
 							model.GetStringTemplates().BuildMissingExampleMessage(name)),
-							locatedPath, prop.KeyNode, mt.ValueNode, mt, propErr)
+							locatedPath, prop.KeyNode, mt.ValueNode, schemaIndex(mtSchema), mt, propErr)
 						propErr = true
 						if len(allPaths) > 1 {
 							result.Paths = allPaths
@@ -297,7 +302,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 				results = append(results,
 					buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message, "media type is missing `examples` or `example`"),
 						path,
-						n, mt.ValueNode, mt, false))
+						n, mt.ValueNode, mediaTypeIndex(mt), mt, false))
 				continue
 			}
 
@@ -313,7 +318,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 				results = append(results,
 					buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message, "media type is missing `examples` or `example`"),
 						path,
-						n, mt.ValueNode, mt, false))
+						n, mt.ValueNode, mediaTypeIndex(mt), mt, false))
 				continue
 			}
 		}
@@ -379,7 +384,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 					locatedPath, allPaths := vacuumUtils.LocateSchemaPropertyPaths(context, prop, keyNode, valueNode)
 					result := buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message,
 						fmt.Sprintf("schema property `%s` is missing `examples` or `example`", name)),
-						locatedPath, prop.KeyNode, s.ValueNode, s, propErr)
+						locatedPath, prop.KeyNode, s.ValueNode, schemaIndex(s), s, propErr)
 					propErr = true
 					if len(allPaths) > 1 {
 						result.Paths = allPaths
@@ -398,7 +403,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 
 				result := buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message, "schema is missing `examples` or `example`"),
 					locatedPath,
-					s.Value.ParentProxy.GetSchemaKeyNode(), s.Value.ParentProxy.GetValueNode(), s, false)
+					s.Value.ParentProxy.GetSchemaKeyNode(), s.Value.ParentProxy.GetValueNode(), nil, s, false)
 
 				// Set the Paths array if there are multiple locations
 				if len(allPaths) > 1 {
@@ -415,7 +420,7 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 
 				result := buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message, "schema is missing `examples` or `example`"),
 					locatedPath,
-					s.Value.ParentProxy.GetSchemaKeyNode(), s.Value.ParentProxy.GetValueNode(), s, false)
+					s.Value.ParentProxy.GetSchemaKeyNode(), s.Value.ParentProxy.GetValueNode(), nil, s, false)
 
 				// Set the Paths array if there are multiple locations
 				if len(allPaths) > 1 {
@@ -661,4 +666,40 @@ func hasExtensibleEnum(schema *base.Schema) bool {
 		}
 	}
 	return false
+}
+
+// ownedOrigin returns the origin of node in the file of owner, or nil when owner did not parse node. A caller passes
+// the index of the model that holds node; a model reached through a $ref has the index of the target file, while its
+// key is written in the referring file, so the pointer check sends such a key to the rolodex search instead. The
+// Rolodex search matches on line, column and content, so it returns the wrong file when another file has an equal
+// node at the same position, and the motor then merges two findings into one.
+func ownedOrigin(node *yaml.Node, owner *index.SpecIndex) *index.NodeOrigin {
+	stored := vacuumUtils.IndexedNodeFor(owner, node)
+	if stored == nil {
+		return nil
+	}
+	return &index.NodeOrigin{
+		Node:             stored,
+		Line:             node.Line,
+		Column:           node.Column,
+		AbsoluteLocation: owner.GetSpecAbsolutePath(),
+		Index:            owner,
+	}
+}
+
+// mediaTypeIndex returns the index that built mt. A media type is never a $ref target, so its key and value are
+// in that index's file.
+func mediaTypeIndex(mt *v3.MediaType) *index.SpecIndex {
+	if mt == nil || mt.Value == nil || mt.Value.GoLow() == nil {
+		return nil
+	}
+	return mt.Value.GoLow().GetIndex()
+}
+
+// schemaIndex returns the index that built s. The keys of its properties map are in that index's file.
+func schemaIndex(s *v3.Schema) *index.SpecIndex {
+	if s == nil || s.Value == nil || s.Value.GoLow() == nil {
+		return nil
+	}
+	return s.Value.GoLow().GetIndex()
 }

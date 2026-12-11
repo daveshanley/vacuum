@@ -1,0 +1,248 @@
+// Copyright 2026 Dave Shanley / Quobix / Princess Beef Heavy Industries, LLC
+// SPDX-License-Identifier: MIT
+
+package motor
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daveshanley/vacuum/model"
+	"github.com/daveshanley/vacuum/rulesets"
+	"github.com/pb33f/testify/assert"
+	"github.com/pb33f/testify/require"
+)
+
+// Two external responses define different media types on the same line. Each finding must keep its own file:
+// a search by line, column and content matches either file, and the motor then collapses the two findings.
+func TestExamplesMissing_MediaTypeKeepsAuthoredFile(t *testing.T) {
+	for _, variant := range []struct {
+		name       string
+		betaPrefix string
+	}{
+		{name: "matching lines"},
+		{name: "different lines", betaPrefix: strings.Repeat("\n", 9)},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			dir, specPath, specBytes := writeExternalMediaTypeFixture(t, variant.betaPrefix)
+			rule := rulesets.GetOAS3ExamplesMissingRule()
+			ruleSet := &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}
+
+			for i := 0; i < 20; i++ {
+				results := ApplyRulesToRuleSet(&RuleSetExecution{
+					RuleSet:           ruleSet,
+					Spec:              specBytes,
+					SpecFileName:      specPath,
+					Base:              dir,
+					AllowLookup:       true,
+					NodeLookupTimeout: 5 * time.Second,
+					SilenceLogs:       true,
+				})
+				require.Empty(t, results.Errors, "iteration %d", i)
+
+				var got []string
+				for _, result := range results.Results {
+					if result.RuleId != rulesets.Oas3ExampleMissingCheck ||
+						!strings.HasPrefix(result.Message, "media type is missing") {
+						continue
+					}
+					require.NotNil(t, result.Origin, "iteration %d: %s", i, result.Path)
+					got = append(got, result.Path+" -> "+filepath.Base(result.Origin.AbsoluteLocation))
+				}
+				sort.Strings(got)
+				assert.Equal(t, []string{
+					"$.paths['/alpha'].get.responses['200'].content['application/json'] -> alpha.yaml",
+					"$.paths['/beta'].get.responses['200'].content['application/json'] -> beta.yaml",
+				}, got, "iteration %d", i)
+			}
+		})
+	}
+}
+
+func writeExternalMediaTypeFixture(t *testing.T, betaPrefix string) (string, string, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	response := func(name string) string {
+		return "description: " + name + " result\ncontent:\n  application/json:\n    schema:\n      type: object\n" +
+			"      description: " + name + " schema\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "alpha.yaml"), []byte(response("alpha")), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "beta.yaml"), []byte(betaPrefix+response("beta")), 0o644))
+
+	specPath := filepath.Join(dir, "openapi.yaml")
+	specBytes := []byte(`openapi: 3.0.3
+info:
+  title: External response sources
+  version: 1.0.0
+paths:
+  /alpha:
+    get:
+      operationId: alpha
+      summary: alpha
+      responses:
+        '200':
+          $ref: alpha.yaml
+  /beta:
+    get:
+      operationId: beta
+      summary: beta
+      responses:
+        '200':
+          $ref: beta.yaml
+`)
+	require.NoError(t, os.WriteFile(specPath, specBytes, 0o644))
+	return dir, specPath, specBytes
+}
+
+// Two operation files hold byte-identical inline request bodies, so their property keys sit at the same line and
+// column. Each finding must keep its own file, so neither is merged into the other. The path of each finding comes
+// from doctor's model lookup by line, which cannot yet tell the two files apart.
+func TestExamplesMissing_IdenticalInlinePropertiesKeepTheirFiles(t *testing.T) {
+	dir := t.TempDir()
+	operation := func(id string) string {
+		return "operationId: " + id + "\nsummary: " + id + "\nrequestBody:\n  content:\n    application/json:\n" +
+			"      schema:\n        properties:\n          rules:\n            type: array\n            items:\n" +
+			"              type: object\nresponses:\n  '204':\n    description: ok\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "add.yaml"), []byte(operation("addRules")), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "remove.yaml"), []byte(operation("removeRules")), 0o644))
+	specPath := filepath.Join(dir, "openapi.yaml")
+	specBytes := []byte("openapi: 3.0.3\ninfo:\n  title: twins\n  version: 1.0.0\npaths:\n  /rules:\n    post:\n" +
+		"      $ref: add.yaml\n    delete:\n      $ref: remove.yaml\n")
+	require.NoError(t, os.WriteFile(specPath, specBytes, 0o644))
+
+	rule := rulesets.GetOAS3ExamplesMissingRule()
+	ruleSet := &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}
+	for i := 0; i < 20; i++ {
+		results := ApplyRulesToRuleSet(&RuleSetExecution{
+			RuleSet: ruleSet, Spec: specBytes, SpecFileName: specPath, Base: dir,
+			AllowLookup: true, NodeLookupTimeout: 5 * time.Second, SilenceLogs: true,
+		})
+		require.Empty(t, results.Errors, "iteration %d", i)
+
+		var got []string
+		for _, result := range results.Results {
+			if strings.Contains(result.Message, "`rules`") {
+				require.NotNil(t, result.Origin, "iteration %d", i)
+				got = append(got, filepath.Base(result.Origin.AbsoluteLocation))
+			}
+		}
+		sort.Strings(got)
+		assert.Equal(t, []string{"add.yaml", "remove.yaml"}, got, "iteration %d", i)
+	}
+}
+
+// A rule on the resolved document reports nodes from the resolved parse. Two operation files with `responses:` at
+// the same line and column must each keep their own file. When `responses:` is the first key of the file, the index
+// stores the enclosing mapping at that position, not the key.
+func TestResolvedRuleFindingsKeepTheirFiles(t *testing.T) {
+	for _, variant := range []struct {
+		name      string
+		operation func(id string) string
+	}{
+		{name: "responses after operationId", operation: func(id string) string {
+			return "operationId: " + id + "\nresponses:\n  '400':\n    description: bad\n"
+		}},
+		{name: "responses first", operation: func(id string) string {
+			return "responses:\n  '400':\n    description: bad\noperationId: " + id + "\n"
+		}},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			assertResolvedFindingsKeepTheirFiles(t, variant.operation)
+		})
+	}
+}
+
+func assertResolvedFindingsKeepTheirFiles(t *testing.T, operation func(id string) string) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "first.yaml"), []byte(operation("first")), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "second.yaml"), []byte(operation("second")), 0o644))
+	specPath := filepath.Join(dir, "openapi.yaml")
+	specBytes := []byte("openapi: 3.0.3\ninfo:\n  title: twins\n  version: 1.0.0\npaths:\n  /first:\n    get:\n" +
+		"      $ref: first.yaml\n  /second:\n    get:\n      $ref: second.yaml\n")
+	require.NoError(t, os.WriteFile(specPath, specBytes, 0o644))
+
+	rs := rulesets.BuildDefaultRuleSets().GenerateOpenAPIRecommendedRuleSet()
+	rule := rs.Rules[rulesets.OperationSuccessResponse]
+	require.NotNil(t, rule)
+	ruleSet := &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}
+	for i := 0; i < 20; i++ {
+		results := ApplyRulesToRuleSet(&RuleSetExecution{
+			RuleSet: ruleSet, Spec: specBytes, SpecFileName: specPath, Base: dir,
+			AllowLookup: true, NodeLookupTimeout: 5 * time.Second, SilenceLogs: true,
+		})
+		require.Empty(t, results.Errors, "iteration %d", i)
+
+		var got []string
+		for _, result := range results.Results {
+			require.NotNil(t, result.Origin, "iteration %d", i)
+			got = append(got, result.Path+" -> "+filepath.Base(result.Origin.AbsoluteLocation))
+		}
+		sort.Strings(got)
+		assert.Equal(t, []string{
+			"$.paths['/first'].get.responses -> first.yaml",
+			"$.paths['/second'].get.responses -> second.yaml",
+		}, got, "iteration %d", i)
+	}
+}
+
+// OpenAPI 3.2 allows a media type to be a $ref. The finding starts at the media type key, which is written in the
+// root file, not in the file that holds the referenced mapping. Both media type branches are covered: a schema
+// without properties, and a schema whose property has no example.
+func TestExamplesMissing_ReferencedMediaTypeKeyStaysInRootFile(t *testing.T) {
+	dir := t.TempDir()
+	pad := strings.Repeat("# padding\n", 11)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "media.yml"),
+		[]byte(pad+"schema:\n  type: object\n  description: plain\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "props.yml"),
+		[]byte(pad+"schema:\n  type: object\n  properties:\n    name:\n      type: string\n"), 0o644))
+	specPath := filepath.Join(dir, "root.yml")
+	specBytes := []byte(`openapi: 3.2.0
+info:
+  title: media refs
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              $ref: media.yml
+          description: ok
+        '201':
+          content:
+            application/xml:
+              $ref: props.yml
+          description: ok
+`)
+	require.NoError(t, os.WriteFile(specPath, specBytes, 0o644))
+
+	rule := rulesets.GetOAS3ExamplesMissingRule()
+	ruleSet := &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}
+	results := ApplyRulesToRuleSet(&RuleSetExecution{
+		RuleSet: ruleSet, Spec: specBytes, SpecFileName: specPath, Base: dir,
+		AllowLookup: true, NodeLookupTimeout: 5 * time.Second, SilenceLogs: true,
+	})
+	require.Empty(t, results.Errors)
+
+	var got []string
+	for _, result := range results.Results {
+		if !strings.HasPrefix(result.Message, "media type is missing") {
+			continue
+		}
+		require.NotNil(t, result.Origin, result.Path)
+		got = append(got, fmt.Sprintf("%s -> %s:%d", result.Path, filepath.Base(result.Origin.AbsoluteLocation),
+			result.Origin.Line))
+	}
+	sort.Strings(got)
+	assert.Equal(t, []string{
+		"$.paths['/pets'].get.responses['200'].content['application/json'] -> root.yml:11",
+		"$.paths['/pets'].get.responses['201'].content['application/xml'] -> props.yml:12",
+	}, got)
+}
