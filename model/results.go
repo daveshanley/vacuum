@@ -91,7 +91,6 @@ func NewRuleResultSetPointer(results []*RuleFunctionResult) *RuleResultSet {
 var paramRegex = regexp.MustCompile(`(\w+)\['([\w{}/:_-]+)'`)
 var indexRegex = regexp.MustCompile(`(\w+)\[(\d+)]`)
 
-// GenerateSpectralReport will return a Spectral compatible report structure, easily serializable
 // appendSpectralPathSegment appends one dot-separated JSONPath segment to path, splitting `name['key']` and `name[0]`
 // into two segments. Most segments have no bracket, so the regular expressions only run when they can match:
 // paramRegex needs "['" and indexRegex needs '[' followed by a digit.
@@ -123,6 +122,7 @@ func hasIndexBracket(s string) bool {
 	return false
 }
 
+// GenerateSpectralReport will return a Spectral compatible report structure, easily serializable
 func (rr *RuleResultSet) GenerateSpectralReport(source string) []reports.SpectralReport {
 
 	report := make([]reports.SpectralReport, 0, len(rr.Results))
