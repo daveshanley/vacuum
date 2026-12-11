@@ -668,22 +668,18 @@ func hasExtensibleEnum(schema *base.Schema) bool {
 	return false
 }
 
-// ownedOrigin returns the origin of node in the file of owner. A caller passes owner only when node is written in
-// the mapping of the model object that owner built: a media type key or root, or a property key of a schema. The
+// ownedOrigin returns the origin of node in the file of owner, or nil when owner did not parse node. A caller passes
+// the index of the model that holds node; a model reached through a $ref has the index of the target file, while its
+// key is written in the referring file, so the pointer check sends such a key to the rolodex search instead. The
 // Rolodex search matches on line, column and content, so it returns the wrong file when another file has an equal
 // node at the same position, and the motor then merges two findings into one.
-//
-// The owner's own lookup runs first: it keeps the node that the index stores at that position, which later path
-// reconciliation reads, and it cannot return another file.
 func ownedOrigin(node *yaml.Node, owner *index.SpecIndex) *index.NodeOrigin {
-	if node == nil || owner == nil {
+	stored := vacuumUtils.IndexedNodeFor(owner, node)
+	if stored == nil {
 		return nil
 	}
-	if origin := owner.FindNodeOrigin(node); origin != nil {
-		return origin
-	}
 	return &index.NodeOrigin{
-		Node:             node,
+		Node:             stored,
 		Line:             node.Line,
 		Column:           node.Column,
 		AbsoluteLocation: owner.GetSpecAbsolutePath(),

@@ -84,7 +84,7 @@ func populateResultOrigins(
 	}
 	nodeOwnerCache := buildNodeOwnerCache(cacheRolodex)
 	// Rules on the resolved document report nodes from the resolved parse, which the cache above does not hold.
-	// Built only when such a node appears.
+	// Each such node is looked up once, by position, in the indexes of the resolved rolodex.
 	var resolvedOwners map[*yaml.Node]*index.SpecIndex
 	fallbackOrigins := make(map[*yaml.Node]*index.NodeOrigin)
 	rootPath := ""
@@ -112,9 +112,14 @@ func populateResultOrigins(
 		ownerIdx, owned := nodeOwnerCache[results[i].StartNode]
 		if !owned && cacheRolodex != resolvedRolodex {
 			if resolvedOwners == nil {
-				resolvedOwners = buildNodePositionOwners(resolvedRolodex)
+				resolvedOwners = make(map[*yaml.Node]*index.SpecIndex)
 			}
-			ownerIdx, owned = resolvedOwners[results[i].StartNode]
+			var seen bool
+			if ownerIdx, seen = resolvedOwners[results[i].StartNode]; !seen {
+				ownerIdx = nodePositionOwner(resolvedRolodex, results[i].StartNode)
+				resolvedOwners[results[i].StartNode] = ownerIdx
+			}
+			owned = ownerIdx != nil
 		}
 		if owned {
 			origin = ownedOrigin(results[i].StartNode, ownerIdx)
@@ -141,28 +146,18 @@ func populateResultOrigins(
 	}
 }
 
-// buildNodePositionOwners maps each node that an index stored at its own line and column to that index. Each file
-// is parsed on its own, so a pointer is stored by one index only. It does not follow child content: after resolution
-// a file's tree also reaches nodes of other files. A search by line, column and content cannot tell two files apart
-// when both have an equal node at the same position, such as `responses:` at the start of a line.
-func buildNodePositionOwners(rolodex *index.Rolodex) map[*yaml.Node]*index.SpecIndex {
-	owners := make(map[*yaml.Node]*index.SpecIndex)
-	add := func(idx *index.SpecIndex) {
-		for _, colMap := range idx.GetNodeMap() {
-			for _, node := range colMap {
-				if _, ok := owners[node]; !ok {
-					owners[node] = idx
-				}
-			}
+// nodePositionOwner returns the index that parsed node, or nil. A search by line, column and content cannot tell two
+// files apart when both have an equal node at the same position, such as `responses:` at the start of a line.
+func nodePositionOwner(rolodex *index.Rolodex, node *yaml.Node) *index.SpecIndex {
+	for _, idx := range rolodex.GetIndexes() {
+		if vacuumUtils.IndexedNodeFor(idx, node) != nil {
+			return idx
 		}
 	}
-	for _, idx := range rolodex.GetIndexes() {
-		add(idx)
+	if rootIdx := rolodex.GetRootIndex(); vacuumUtils.IndexedNodeFor(rootIdx, node) != nil {
+		return rootIdx
 	}
-	if rootIdx := rolodex.GetRootIndex(); rootIdx != nil {
-		add(rootIdx)
-	}
-	return owners
+	return nil
 }
 
 func finalizeResultPaths(
