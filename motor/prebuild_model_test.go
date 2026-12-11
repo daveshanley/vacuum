@@ -68,4 +68,10 @@ func TestRuleSetUsesFunction(t *testing.T) {
 		"custom": {Then: []any{map[string]any{"function": "truthy"}, map[string]any{"function": "oasDocumentSchema"}}},
 	}}
 	assert.True(t, ruleSetUsesFunction(listed, "oasDocumentSchema"))
+
+	withNil := &rulesets.RuleSet{Rules: map[string]*model.Rule{
+		"removed": nil,
+		"custom":  {Then: map[string]any{"function": "truthy"}},
+	}}
+	assert.False(t, ruleSetUsesFunction(withNil, "oasDocumentSchema"))
 }
