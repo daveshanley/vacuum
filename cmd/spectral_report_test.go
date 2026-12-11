@@ -2,11 +2,14 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/daveshanley/vacuum/motor"
 	"github.com/pb33f/testify/assert"
 	"github.com/pb33f/testify/require"
 )
@@ -187,4 +190,35 @@ func TestGetSpectralReportCommand_NoArgs(t *testing.T) {
 	cmd.SetArgs([]string{})
 	cmdErr := cmd.Execute()
 	assert.Error(t, cmdErr)
+}
+
+func TestWriteExecutionErrors_NamesTimedOutRule(t *testing.T) {
+	var stderr bytes.Buffer
+	writeExecutionErrors(&stderr, "api.yaml", []error{
+		&motor.RuleTimeoutError{RuleId: "camel-case-properties", Timeout: time.Second},
+		nil,
+		errors.New("lookup failed"),
+	})
+
+	assert.Equal(t,
+		"Warning: api.yaml: rule camel-case-properties timed out after 1s; increase --timeout to allow more time\n"+
+			"Warning: api.yaml: lookup failed\n",
+		stderr.String())
+}
+
+func TestWriteExecutionErrors_NoErrorsWritesNothing(t *testing.T) {
+	var stderr bytes.Buffer
+	writeExecutionErrors(&stderr, "api.yaml", nil)
+	assert.Empty(t, stderr.String())
+}
+
+func TestGetSpectralReportCommand_StdOutCleanRunHasNoWarnings(t *testing.T) {
+	cmd := GetSpectralReportCommand()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"-o", "../model/test_files/burgershop.openapi.yaml"})
+
+	require.NoError(t, cmd.Execute())
+	assert.Empty(t, stderr.String())
 }
