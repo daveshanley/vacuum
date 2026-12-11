@@ -10,6 +10,7 @@ import (
 	"github.com/daveshanley/vacuum/model"
 	"github.com/daveshanley/vacuum/rulesets"
 	"github.com/pb33f/libopenapi"
+	"github.com/pb33f/libopenapi/datamodel"
 	"github.com/pb33f/testify/assert"
 	"github.com/pb33f/testify/require"
 )
@@ -58,20 +59,44 @@ paths:
 	assert.False(t, prebuildV3Model(doc, "", stopped).built)
 }
 
-func TestRuleSetUsesFunction(t *testing.T) {
+func TestRuleSetRunsFunction(t *testing.T) {
 	recommended := rulesets.BuildDefaultRuleSets().GenerateOpenAPIRecommendedRuleSet()
-	assert.True(t, ruleSetUsesFunction(recommended, "oasDocumentSchema"))
-	assert.False(t, ruleSetUsesFunction(recommended, "noSuchFunction"))
-	assert.False(t, ruleSetUsesFunction(nil, "oasDocumentSchema"))
+	assert.True(t, ruleSetRunsFunction(recommended, model.OAS3, "oasDocumentSchema"))
+	assert.False(t, ruleSetRunsFunction(recommended, model.OAS3, "noSuchFunction"))
+	assert.False(t, ruleSetRunsFunction(nil, model.OAS3, "oasDocumentSchema"))
+
+	// the OAS2 schema rule runs the same function, but rule execution filters it out of an OAS3 run.
+	oas2 := rulesets.GetOAS2SchemaRule()
+	oas2Only := &rulesets.RuleSet{Rules: map[string]*model.Rule{oas2.Id: oas2}}
+	assert.False(t, ruleSetRunsFunction(oas2Only, model.OAS3, "oasDocumentSchema"))
+	assert.True(t, ruleSetRunsFunction(oas2Only, model.OAS2, "oasDocumentSchema"))
 
 	listed := &rulesets.RuleSet{Rules: map[string]*model.Rule{
 		"custom": {Then: []any{map[string]any{"function": "truthy"}, map[string]any{"function": "oasDocumentSchema"}}},
 	}}
-	assert.True(t, ruleSetUsesFunction(listed, "oasDocumentSchema"))
+	assert.True(t, ruleSetRunsFunction(listed, model.OAS3, "oasDocumentSchema"))
 
 	withNil := &rulesets.RuleSet{Rules: map[string]*model.Rule{
 		"removed": nil,
 		"custom":  {Then: map[string]any{"function": "truthy"}},
 	}}
-	assert.False(t, ruleSetUsesFunction(withNil, "oasDocumentSchema"))
+	assert.False(t, ruleSetRunsFunction(withNil, model.OAS3, "oasDocumentSchema"))
+}
+
+func TestPrepareDocumentSchema(t *testing.T) {
+	recommended := rulesets.BuildDefaultRuleSets().GenerateOpenAPIRecommendedRuleSet()
+	oas3 := &datamodel.SpecInfo{SpecFormat: model.OAS3}
+	run := &RuleSetExecution{RuleSet: recommended}
+
+	assert.True(t, prepareDocumentSchema(run, ExecutionOptions{}, oas3))
+	assert.False(t, prepareDocumentSchema(run, ExecutionOptions{ResolveAllRefs: true}, oas3))
+	assert.False(t, prepareDocumentSchema(run, ExecutionOptions{NestedRefsDocContext: true}, oas3))
+	assert.False(t, prepareDocumentSchema(run, ExecutionOptions{}, nil))
+	assert.False(t, prepareDocumentSchema(run, ExecutionOptions{}, &datamodel.SpecInfo{}), "no format, no selection")
+
+	oas2 := rulesets.GetOAS2SchemaRule()
+	oas2Only := &RuleSetExecution{RuleSet: &rulesets.RuleSet{Rules: map[string]*model.Rule{oas2.Id: oas2}}}
+	assert.False(t, prepareDocumentSchema(oas2Only, ExecutionOptions{}, oas3))
+	oas2Only.SpecFormat = model.OAS2
+	assert.True(t, prepareDocumentSchema(oas2Only, ExecutionOptions{}, oas3), "the format override decides")
 }
