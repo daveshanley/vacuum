@@ -13,8 +13,10 @@ import (
 	"github.com/daveshanley/vacuum/model"
 	drModel "github.com/pb33f/doctor/model"
 	"github.com/pb33f/doctor/model/high/v3"
+	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi"
 	"github.com/pb33f/libopenapi/datamodel"
+	"github.com/pb33f/libopenapi/index"
 	"github.com/pb33f/testify/assert"
 	"github.com/pb33f/testify/require"
 )
@@ -101,6 +103,34 @@ components:
 	cachedResult, ok := cached.(*schemaPathResult)
 	require.True(t, ok)
 	assert.Greater(t, len(cachedResult.allPaths), 1)
+}
+
+func TestRepeatedFileReferences_OnlyRepeatedWholeFiles(t *testing.T) {
+	var root yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(`components:
+  responses:
+    One: {$ref: item.yaml}
+    Two: {$ref: list.yaml}
+    Three: {$ref: ./item.yaml}
+    Four: {$ref: 'item.yaml#/nested'}
+    Five: {$ref: 'item.yaml#/nested'}
+    Six: {$ref: item.yaml}
+`), &root))
+	cfg := index.CreateClosedAPIIndexConfig()
+	cfg.BasePath = t.TempDir()
+	cfg.SpecAbsolutePath = filepath.Join(cfg.BasePath, "api.yaml")
+	source := index.NewSpecIndexWithConfig(&root, cfg)
+	t.Cleanup(source.Release)
+	cache := &sync.Map{}
+	for _, store := range []*sync.Map{nil, cache, cache} {
+		refs := repeatedFileReferences(model.RuleFunctionContext{Index: source, SchemaPathCache: store})
+		require.Len(t, refs, 1)
+		var lines []int
+		for _, node := range refs[filepath.Join(cfg.BasePath, "item.yaml")] {
+			lines = append(lines, node.Line)
+		}
+		assert.ElementsMatch(t, []int{3, 5, 8}, lines)
+	}
 }
 
 func TestLocateSchemaPropertyPaths_ExternalRefChainAliases(t *testing.T) {

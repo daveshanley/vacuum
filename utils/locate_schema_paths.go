@@ -5,6 +5,7 @@ package utils
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/daveshanley/vacuum/model"
 	"github.com/pb33f/doctor/model/high/v3"
@@ -100,6 +101,74 @@ func LocateSchemaPropertyPaths(
 		})
 	}
 	return primaryPath, allPaths
+}
+
+// LocateReferencedPropertyPaths returns the declared property path and its
+// aliases when several operations reference the containing file directly.
+func LocateReferencedPropertyPaths(ctx model.RuleFunctionContext, owner *index.SpecIndex, proxy *v3.SchemaProxy) (string, []string) {
+	if proxy == nil {
+		return "", nil
+	}
+	declared := proxy.GenerateJSONPath()
+	if ctx.Index == nil || owner == nil || owner == ctx.Index {
+		return declared, nil
+	}
+	file := owner.GetSpecAbsolutePath()
+	if file == "" || ctx.Index.GetAllReferences()[file] == nil {
+		return declared, nil
+	}
+	refs := repeatedFileReferences(ctx)[file]
+	if len(refs) < 2 {
+		return declared, nil
+	}
+	suffix, ok := NodePathIndexForContext(ctx, owner.GetRootNode()).Lookup(proxy.KeyNode)
+	if !ok {
+		return declared, nil
+	}
+	suffix = strings.TrimPrefix(canonicalizeSchemaAliasPath(suffix), "$")
+	root := NodePathIndexForContext(ctx, ctx.Index.GetRootNode())
+	paths := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if path, found := root.Lookup(ref); found {
+			paths = append(paths, path+suffix)
+		}
+	}
+	return buildStablePrimaryAndPaths(declared, paths)
+}
+
+type fileReferencesKey struct{ source *index.SpecIndex }
+
+// Group references once per document. The index already holds one occurrence
+// of each target, so only repeated files need extra storage.
+func repeatedFileReferences(ctx model.RuleFunctionContext) map[string][]*yaml.Node {
+	build := func() map[string][]*yaml.Node {
+		refs := make(map[string][]*yaml.Node)
+		unique := ctx.Index.GetAllReferences()
+		for _, ref := range ctx.Index.GetAllSequencedReferences() {
+			if ref == nil || strings.Contains(ref.FullDefinition, "#") {
+				continue
+			}
+			file := ref.FullDefinition
+			first := unique[file]
+			if first == nil || first == ref {
+				continue
+			}
+			if refs[file] == nil {
+				refs[file] = []*yaml.Node{first.Node}
+			}
+			refs[file] = append(refs[file], ref.Node)
+		}
+		return refs
+	}
+	if ctx.SchemaPathCache == nil {
+		return build()
+	}
+	key := fileReferencesKey{ctx.Index}
+	if cached, ok := ctx.SchemaPathCache.Load(key); ok {
+		return cached.(func() map[string][]*yaml.Node)()
+	}
+	cached, _ := ctx.SchemaPathCache.LoadOrStore(key, sync.OnceValue(build))
+	return cached.(func() map[string][]*yaml.Node)()
 }
 
 func locateSchemaReferenceAliasPaths(context model.RuleFunctionContext, schema *v3.Schema) []string {

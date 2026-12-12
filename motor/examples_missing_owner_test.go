@@ -258,10 +258,16 @@ paths:
 	}, got)
 }
 
-// Both responses reference one schema. The cached array item is a different
-// placement from the project property reported by the second response.
+// The list caches the schema as array items. Both operations on /beta use
+// the same project property, so one finding must retain both operation paths.
 func TestExamplesMissing_CachedPropertyKeepsDeclaration(t *testing.T) {
 	dir, path, spec := writeExternalMediaTypeFixture(t, "", false)
+	spec = append(spec, `    post:
+      responses:
+        '201':
+          $ref: beta.yaml
+`...)
+	require.NoError(t, os.WriteFile(path, spec, 0o644))
 	for file, body := range map[string]string{
 		"alpha.yaml": `description: list
 content:
@@ -300,7 +306,12 @@ content:
 		assert.Equal(t, "beta.yaml", filepath.Base(result.Origin.AbsoluteLocation))
 		assert.Equal(t, 6, result.Origin.Line)
 		assert.Equal(t, "project", result.StartNode.Value)
-		assert.Equal(t, "$.paths['/beta'].get.responses['200'].content['application/json'].schema.properties['project']", result.Path)
+		want := []string{
+			"$.paths['/beta'].get.responses['200'].content['application/json'].schema.properties['project']",
+			"$.paths['/beta'].post.responses['201'].content['application/json'].schema.properties['project']",
+		}
+		assert.Equal(t, want[0], result.Path)
+		assert.Equal(t, want, result.Paths)
 	}
 	require.Equal(t, 1, found)
 }

@@ -261,10 +261,11 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 						if prop == nil || prop.Value == nil || checkProps(prop) {
 							continue
 						}
-						start, locatedPath, allPaths := examplePropertyLocation(context, proxy, prop)
+						owner := schemaIndex(mtSchema)
+						start, locatedPath, allPaths := examplePropertyLocation(context, owner, proxy, prop)
 						result := buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message,
 							model.GetStringTemplates().BuildMissingExampleMessage(name)),
-							locatedPath, start, mt.ValueNode, schemaIndex(mtSchema), mt, propErr)
+							locatedPath, start, mt.ValueNode, owner, mt, propErr)
 						propErr = true
 						if len(allPaths) > 1 {
 							result.Paths = allPaths
@@ -362,10 +363,11 @@ func (em ExamplesMissing) RunRule(_ []*yaml.Node, context model.RuleFunctionCont
 					if prop == nil || prop.Value == nil || checkProps(prop) {
 						continue
 					}
-					start, locatedPath, allPaths := examplePropertyLocation(context, proxy, prop)
+					owner := schemaIndex(s)
+					start, locatedPath, allPaths := examplePropertyLocation(context, owner, proxy, prop)
 					result := buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message,
 						fmt.Sprintf("schema property `%s` is missing `examples` or `example`", name)),
-						locatedPath, start, s.ValueNode, schemaIndex(s), s, propErr)
+						locatedPath, start, s.ValueNode, owner, s, propErr)
 					propErr = true
 					if len(allPaths) > 1 {
 						result.Paths = allPaths
@@ -688,7 +690,7 @@ func mediaTypeIndex(mt *v3.MediaType, node *yaml.Node) *index.SpecIndex {
 
 // A cached schema can have the path of an array item that references the same
 // target. Its property proxy retains the key and path of this declaration.
-func examplePropertyLocation(ctx model.RuleFunctionContext, proxy *v3.SchemaProxy, prop *v3.Schema) (*yaml.Node, string, []string) {
+func examplePropertyLocation(ctx model.RuleFunctionContext, owner *index.SpecIndex, proxy *v3.SchemaProxy, prop *v3.Schema) (*yaml.Node, string, []string) {
 	key, value := schemaTypeLookupNodes(prop)
 	path, paths := vacuumUtils.LocateSchemaPropertyPaths(ctx, prop, key, value)
 	if proxy.KeyNode == nil {
@@ -697,7 +699,10 @@ func examplePropertyLocation(ctx model.RuleFunctionContext, proxy *v3.SchemaProx
 	if proxy.KeyNode == prop.KeyNode && (proxy.Value == nil || !proxy.Value.IsReference()) {
 		return proxy.KeyNode, path, paths
 	}
-	declared := proxy.GenerateJSONPath()
+	declared, declarations := vacuumUtils.LocateReferencedPropertyPaths(ctx, owner, proxy)
+	if len(declarations) > 1 {
+		return proxy.KeyNode, declared, declarations
+	}
 	if declared == "" || declared == path {
 		return proxy.KeyNode, path, paths
 	}
