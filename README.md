@@ -42,6 +42,20 @@ brew install --cask daveshanley/vacuum/vacuum
 npm i -g @quobix/vacuum
 ```
 
+If npm reports that it blocked the package's `postinstall` script, the
+installation has not downloaded the vacuum binary. To allow just this package's
+script for this install, rerun the command with both the
+[`--allow-scripts` option](https://docs.npmjs.com/cli/v12/commands/npm-install#allow-scripts)
+and the package name:
+
+```bash
+npm install --global --allow-scripts=@quobix/vacuum @quobix/vacuum
+vacuum version
+```
+
+If you can't allow install scripts, use a prebuilt binary from the
+[GitHub releases](https://github.com/daveshanley/vacuum/releases) instead.
+
 ## Install using curl
 
 ```bash
