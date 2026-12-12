@@ -68,13 +68,16 @@ func canonicalSchemaPath(path string, reference bool) string {
 		return path
 	}
 	normalized := "$"
+	previousIsMapKey := false
 	for i, segment := range segments {
 		if segment.Kind == jsonpath.SegmentKindArrayIndex {
+			previousIsMapKey = false
 			normalized = AppendResultPathIndex(normalized, int(segment.Index))
 			continue
 		}
 		mapKey := i == 2 && segments[0].Key == "components" && (reference || segments[1].Key == "schemas")
-		if i > 0 {
+		// A component named "headers" must leave its own fields in dot notation.
+		if i > 0 && !previousIsMapKey {
 			switch segments[i-1].Key {
 			case "properties", "patternProperties":
 				mapKey = true
@@ -82,6 +85,7 @@ func canonicalSchemaPath(path string, reference bool) string {
 				mapKey = reference
 			}
 		}
+		previousIsMapKey = mapKey
 		if mapKey && IsSimpleResultPathKey(segment.Key) {
 			normalized += "['" + segment.Key + "']"
 		} else {
