@@ -83,9 +83,9 @@ func populateResultOrigins(
 		cacheRolodex = resolvedRolodex
 	}
 	nodeOwnerCache := buildNodeOwnerCache(cacheRolodex)
-	// Rules on the resolved document report nodes from the resolved parse, which the cache above does not hold.
-	// Each such node is looked up once, by position, in the indexes of the resolved rolodex.
-	var resolvedOwners map[*yaml.Node]*index.SpecIndex
+	if cacheRolodex != resolvedRolodex {
+		addResolvedOwners(results, resolvedRolodex, nodeOwnerCache)
+	}
 	fallbackOrigins := make(map[*yaml.Node]*index.NodeOrigin)
 	rootPath := ""
 	if rootIdx := resolvedRolodex.GetRootIndex(); rootIdx != nil {
@@ -109,19 +109,7 @@ func populateResultOrigins(
 			continue
 		}
 		var origin *index.NodeOrigin
-		ownerIdx, owned := nodeOwnerCache[results[i].StartNode]
-		if !owned && cacheRolodex != resolvedRolodex {
-			if resolvedOwners == nil {
-				resolvedOwners = make(map[*yaml.Node]*index.SpecIndex)
-			}
-			var seen bool
-			if ownerIdx, seen = resolvedOwners[results[i].StartNode]; !seen {
-				ownerIdx = nodePositionOwner(resolvedRolodex, results[i].StartNode)
-				resolvedOwners[results[i].StartNode] = ownerIdx
-			}
-			owned = ownerIdx != nil
-		}
-		if owned {
+		if ownerIdx := nodeOwnerCache[results[i].StartNode]; ownerIdx != nil {
 			origin = ownedOrigin(results[i].StartNode, ownerIdx)
 		} else {
 			// Root-level JS findings can share a node absent from the owner cache.
@@ -146,18 +134,44 @@ func populateResultOrigins(
 	}
 }
 
-// nodePositionOwner returns the index that parsed node, or nil. A search by line, column and content cannot tell two
-// files apart when both have an equal node at the same position, such as `responses:` at the start of a line.
-func nodePositionOwner(rolodex *index.Rolodex, node *yaml.Node) *index.SpecIndex {
-	for _, idx := range rolodex.GetIndexes() {
-		if vacuumUtils.IndexedNodeFor(idx, node) != nil {
-			return idx
+// Resolved rules use a separate parse. Group missing pointers by position so
+// each file is checked once for all findings at the same line and column.
+func addResolvedOwners(results []model.RuleFunctionResult, rolodex *index.Rolodex, owners map[*yaml.Node]*index.SpecIndex) {
+	positions := make(map[resultPathPosition]int)
+	for i := range results {
+		node := results[i].StartNode
+		if node == nil || results[i].Origin != nil {
+			continue
+		}
+		if _, seen := owners[node]; !seen {
+			owners[node] = nil
+			positions[resultPathPosition{node.Line, node.Column}]++
 		}
 	}
-	if rootIdx := rolodex.GetRootIndex(); vacuumUtils.IndexedNodeFor(rootIdx, node) != nil {
-		return rootIdx
+	if len(positions) == 0 {
+		return
 	}
-	return nil
+	indexes := rolodex.GetIndexes()
+	root := rolodex.GetRootIndex()
+	for pos, remaining := range positions {
+		match := func(idx *index.SpecIndex) {
+			for _, candidate := range vacuumUtils.IndexedNodesAt(idx, pos.line, pos.column) {
+				if owner, wanted := owners[candidate]; wanted && owner == nil {
+					owners[candidate] = idx
+					remaining--
+				}
+			}
+		}
+		if root != nil {
+			match(root)
+		}
+		for _, idx := range indexes {
+			if remaining == 0 {
+				break
+			}
+			match(idx)
+		}
+	}
 }
 
 func finalizeResultPaths(
