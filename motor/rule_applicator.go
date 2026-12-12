@@ -1732,9 +1732,8 @@ func prebuildV3Model(doc libopenapi.Document, specFormat string, control *execut
 // prepareDocumentSchemaValidation is the document schema warm-up; tests replace it to observe its lifetime.
 var prepareDocumentSchemaValidation = openapi_functions.PrepareDocumentSchemaValidation
 
-// prepareDocumentSchema reports whether the document schema warm-up should run for a document parsed into info:
-// a rule that runs oasDocumentSchema applies to its format, as rule execution selects it, and reads the unresolved
-// document. With no format known yet, the selection is not known either, so the warm-up does not run.
+// Only warm the unresolved document for an unconditional root rule. Other selectors
+// can match nothing, so leave JSON conversion to the rule if it runs.
 func prepareDocumentSchema(execution *RuleSetExecution, opts ExecutionOptions, info *datamodel.SpecInfo) bool {
 	if opts.ResolveAllRefs || opts.NestedRefsDocContext || info == nil {
 		return false
@@ -1743,16 +1742,15 @@ func prepareDocumentSchema(execution *RuleSetExecution, opts ExecutionOptions, i
 	if format == "" {
 		format = info.SpecFormat
 	}
-	return format != "" && ruleSetRunsFunction(execution.RuleSet, format, "oasDocumentSchema")
+	return format != "" && ruleSetRunsRootFunction(execution.RuleSet, format, "oasDocumentSchema")
 }
 
-// ruleSetRunsFunction reports whether a rule of rs that applies to format runs the function called name.
-func ruleSetRunsFunction(rs *rulesets.RuleSet, format, name string) bool {
+func ruleSetRunsRootFunction(rs *rulesets.RuleSet, format, name string) bool {
 	if rs == nil {
 		return false
 	}
 	for _, rule := range rs.Rules {
-		if rule != nil && ruleAppliesToFormat(rs, rule, format) && ruleUsesFunction(rule, name) {
+		if rule != nil && rule.Given == "$" && ruleAppliesToFormat(rs, rule, format) && ruleUsesFunction(rule, name) {
 			return true
 		}
 	}
