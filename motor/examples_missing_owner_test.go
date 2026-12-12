@@ -261,6 +261,16 @@ paths:
 // The list caches the schema as array items. The other responses use the
 // same project property, so one finding must retain each path once.
 func TestExamplesMissing_CachedPropertyKeepsDeclaration(t *testing.T) {
+	t.Run("plain key", func(t *testing.T) {
+		checkCachedPropertyDeclaration(t, "project", "['project']")
+	})
+	t.Run("literal backslash", func(t *testing.T) {
+		checkCachedPropertyDeclaration(t, `project\name`, `["project\\name"]`)
+	})
+}
+
+func checkCachedPropertyDeclaration(t *testing.T, name, keyPath string) {
+	t.Helper()
 	dir, path, spec := writeExternalMediaTypeFixture(t, "", false)
 	spec = append(spec, `        default:
           $ref: beta.yaml
@@ -284,14 +294,14 @@ content:
       items:
         $ref: project.yaml
 `,
-		"beta.yaml": `description: one
+		"beta.yaml": fmt.Sprintf(`description: one
 content:
   application/json:
     schema:
       properties:
-        project:
+        %s:
           $ref: project.yaml
-`,
+`, name),
 		"project.yaml": "type: object\nproperties:\n  value:\n    type: string\n",
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(body), 0o644))
@@ -305,19 +315,20 @@ content:
 	require.Empty(t, results.Errors)
 	var found int
 	for _, result := range results.Results {
-		if result.Message != model.GetStringTemplates().BuildMissingExampleMessage("project") {
+		if result.Message != model.GetStringTemplates().BuildMissingExampleMessage(name) {
 			continue
 		}
 		found++
 		require.NotNil(t, result.Origin)
 		assert.Equal(t, "beta.yaml", filepath.Base(result.Origin.AbsoluteLocation))
 		assert.Equal(t, 6, result.Origin.Line)
-		assert.Equal(t, "project", result.StartNode.Value)
+		assert.Equal(t, name, result.StartNode.Value)
+		property := ".content['application/json'].schema.properties" + keyPath
 		want := []string{
-			`$.paths["/team's-project"].get.responses['200'].content['application/json'].schema.properties['project']`,
-			"$.paths['/beta'].get.responses['200'].content['application/json'].schema.properties['project']",
-			"$.paths['/beta'].get.responses['default'].content['application/json'].schema.properties['project']",
-			"$.paths['/beta'].post.responses['default'].content['application/json'].schema.properties['project']",
+			`$.paths["/team's-project"].get.responses['200']` + property,
+			"$.paths['/beta'].get.responses['200']" + property,
+			"$.paths['/beta'].get.responses['default']" + property,
+			"$.paths['/beta'].post.responses['default']" + property,
 		}
 		assert.Equal(t, want[0], result.Path)
 		assert.Equal(t, want, result.Paths)
