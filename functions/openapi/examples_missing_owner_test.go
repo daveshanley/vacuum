@@ -108,9 +108,9 @@ func TestOwnedOrigin_OnlyForNodesTheOwnerParsed(t *testing.T) {
 }
 
 func TestOwnerIndexes_NilWithoutALowModel(t *testing.T) {
-	assert.Nil(t, mediaTypeIndex(nil))
-	assert.Nil(t, mediaTypeIndex(&v3.MediaType{}))
-	assert.Nil(t, mediaTypeIndex(&v3.MediaType{Value: &highv3.MediaType{}}))
+	assert.Nil(t, mediaTypeIndex(nil, nil))
+	assert.Nil(t, mediaTypeIndex(&v3.MediaType{}, nil))
+	assert.Nil(t, mediaTypeIndex(&v3.MediaType{Value: &highv3.MediaType{}}, nil))
 
 	assert.Nil(t, schemaIndex(nil))
 	assert.Nil(t, schemaIndex(&v3.Schema{}))
