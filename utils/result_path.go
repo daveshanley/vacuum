@@ -53,6 +53,12 @@ func CanonicalSchemaPath(path string) string {
 	if !strings.Contains(path, ".components.schemas.") && !strings.Contains(path, ".properties.") && !strings.Contains(path, ".patternProperties.") {
 		return path
 	}
+	return canonicalSchemaPath(path, false)
+}
+
+// Reference paths also contain OpenAPI map keys. Match Doctor's bracket
+// notation so a default response and its generated alias count only once.
+func canonicalSchemaPath(path string, reference bool) string {
 	parsed, err := jsonpath.NewPath(path)
 	if err != nil || !parsed.IsSingular() {
 		return path
@@ -67,9 +73,16 @@ func CanonicalSchemaPath(path string) string {
 			normalized = AppendResultPathIndex(normalized, int(segment.Index))
 			continue
 		}
-		schemaName := i == 2 && segments[0].Key == "components" && segments[1].Key == "schemas"
-		propertyName := i > 0 && (segments[i-1].Key == "properties" || segments[i-1].Key == "patternProperties")
-		if (schemaName || propertyName) && IsSimpleResultPathKey(segment.Key) {
+		mapKey := i == 2 && segments[0].Key == "components" && (reference || segments[1].Key == "schemas")
+		if i > 0 {
+			switch segments[i-1].Key {
+			case "properties", "patternProperties":
+				mapKey = true
+			case "responses", "headers", "webhooks", "callbacks", "content", "encoding":
+				mapKey = reference
+			}
+		}
+		if mapKey && IsSimpleResultPathKey(segment.Key) {
 			normalized += "['" + segment.Key + "']"
 		} else {
 			normalized = AppendResultPathSegment(normalized, segment.Key)
