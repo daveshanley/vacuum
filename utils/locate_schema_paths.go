@@ -130,10 +130,17 @@ func LocateReferencedPropertyPaths(ctx model.RuleFunctionContext, owner *index.S
 	paths := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		if path, found := root.Lookup(ref); found {
-			paths = append(paths, canonicalSchemaPath(path+suffix, true))
+			if alias := canonicalSchemaPath(path+suffix, true); alias != "" {
+				paths = append(paths, alias)
+			}
 		}
 	}
-	return buildStablePrimaryAndPaths(declared, paths)
+	if len(paths) < 2 {
+		return declared, nil
+	}
+	// Keep indirect uses too, but ignore a malformed proxy path when a key
+	// contains a quote. The source nodes supply the escaped form.
+	return buildStablePrimaryAndPaths(canonicalSchemaPath(declared, true), paths)
 }
 
 type fileReferencesKey struct{ source *index.SpecIndex }
