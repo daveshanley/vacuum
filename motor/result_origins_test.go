@@ -176,3 +176,60 @@ func BenchmarkPopulateResultOriginsRepeatedRoot(b *testing.B) {
 		})
 	}
 }
+
+func TestResolvedOwnersSharePositionAcrossFiles(t *testing.T) {
+	root := originTestIndex(t, "name: same\n", "root.yml")
+	child := originTestIndex(t, "name: same\n", "child.yml")
+	rolodex := originTestRolodex(t, root, child)
+	rootKey := root.GetRootNode().Content[0].Content[0]
+	childMap := child.GetRootNode().Content[0]
+	childKey := childMap.Content[0]
+	copyKey := *childKey
+	results := []model.RuleFunctionResult{
+		{StartNode: childKey}, {StartNode: rootKey}, {StartNode: childMap},
+		{StartNode: childKey}, {StartNode: &copyKey}, {},
+	}
+	owners := make(map[*yaml.Node]*index.SpecIndex)
+	addResolvedOwners(results, rolodex, owners)
+	require.Same(t, root, owners[rootKey])
+	require.Same(t, child, owners[childKey])
+	require.Same(t, child, owners[childMap])
+	require.Nil(t, owners[&copyKey])
+
+	// Both the root and a referring file can contain the target's first key
+	// after resolution. Only the target index parsed the key's paired value.
+	target := originTestIndex(t, "name: same\n", "target.yml")
+	rolodex.AddIndex(target)
+	targetMap := target.GetRootNode().Content[0]
+	root.GetRootNode().Content[0].Content = targetMap.Content
+	childMap.Content = targetMap.Content
+	clear(owners)
+	targetKey := targetMap.Content[0]
+	addResolvedOwners([]model.RuleFunctionResult{{StartNode: targetKey}}, rolodex, owners)
+	require.Same(t, target, owners[targetKey])
+}
+
+func BenchmarkResolvedOwners(b *testing.B) {
+	for _, files := range []int{1, 64, 256, 1024} {
+		b.Run(fmt.Sprint(files), func(b *testing.B) {
+			rolodex := index.NewRolodex(index.CreateClosedAPIIndexConfig())
+			b.Cleanup(rolodex.Release)
+			results := make([]model.RuleFunctionResult, files)
+			for i := range results {
+				idx := originTestIndex(b, "description: example\n", fmt.Sprintf("%d.yml", i))
+				rolodex.AddIndex(idx)
+				results[i].StartNode = idx.GetRootNode().Content[0].Content[1]
+				idx.GetNode(1, 14)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				owners := make(map[*yaml.Node]*index.SpecIndex, files)
+				addResolvedOwners(results, rolodex, owners)
+				if owners[results[files-1].StartNode] == nil {
+					b.Fatal("missing owner")
+				}
+			}
+		})
+	}
+}
