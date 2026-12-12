@@ -125,12 +125,12 @@ func LocateReferencedPropertyPaths(ctx model.RuleFunctionContext, owner *index.S
 	if !ok {
 		return declared, nil
 	}
-	suffix = strings.TrimPrefix(canonicalizeSchemaAliasPath(suffix), "$")
+	suffix = strings.TrimPrefix(suffix, "$")
 	root := NodePathIndexForContext(ctx, ctx.Index.GetRootNode())
 	paths := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		if path, found := root.Lookup(ref); found {
-			paths = append(paths, path+suffix)
+			paths = append(paths, canonicalSchemaPath(path+suffix, true))
 		}
 	}
 	return buildStablePrimaryAndPaths(declared, paths)

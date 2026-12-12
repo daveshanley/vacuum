@@ -18,6 +18,17 @@ func TestResultPathPreservesLiteralKeys(t *testing.T) {
 	}
 }
 
+func TestCanonicalSchemaPathForReferenceAliases(t *testing.T) {
+	for input, want := range map[string]string{
+		"$.paths['/a.responses.default'].get.responses.default": "$.paths['/a.responses.default'].get.responses['default']",
+		"$.components.responses.Shared":                         "$.components.responses['Shared']",
+		"$.components.requestBodies.Shared":                     "$.components.requestBodies['Shared']",
+		"$.components.schemas.Shared.properties.id":             "$.components.schemas['Shared'].properties['id']",
+	} {
+		require.Equal(t, want, canonicalSchemaPath(input, true))
+	}
+}
+
 func TestCanonicalSchemaPathPreservesLiteralKeys(t *testing.T) {
 	for _, path := range []string{"$['x.properties.foo']", "$['x.patternProperties.foo']", "$['x.components.schemas.foo']", `$.components.schemas["a'b"]`, "$.properties['a.b']"} {
 		require.Equal(t, path, CanonicalSchemaPath(path))
