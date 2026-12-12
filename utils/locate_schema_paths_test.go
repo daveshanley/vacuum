@@ -133,6 +133,49 @@ func TestRepeatedFileReferences_OnlyRepeatedWholeFiles(t *testing.T) {
 	}
 }
 
+// A key from another parse of the same file has the same position but must
+// not acquire aliases from a declaration it does not belong to.
+func TestLocateReferencedPropertyPaths_RequiresOwnedKey(t *testing.T) {
+	dir := t.TempDir()
+	makeIndex := func(file, spec string) *index.SpecIndex {
+		var doc yaml.Node
+		require.NoError(t, yaml.Unmarshal([]byte(spec), &doc))
+		cfg := index.CreateClosedAPIIndexConfig()
+		cfg.BasePath = dir
+		cfg.SpecAbsolutePath = filepath.Join(dir, file)
+		idx := index.NewSpecIndexWithConfig(&doc, cfg)
+		t.Cleanup(idx.Release)
+		return idx
+	}
+	root := makeIndex("root.yml", `components:
+  schemas:
+    One: {$ref: item.yml}
+    Two: {$ref: item.yml}
+    Three: {$ref: list.yml}
+`)
+	ctx := model.RuleFunctionContext{Index: root, SchemaPathCache: &sync.Map{}}
+	path, aliases := LocateReferencedPropertyPaths(ctx, nil, nil)
+	require.Empty(t, path)
+	require.Nil(t, aliases)
+
+	const spec = "properties: {id: {type: string}}"
+	source := makeIndex("item.yml", spec)
+	proxy := &v3.SchemaProxy{}
+	proxy.PathSegment = "$.components.schemas['One'].properties"
+	proxy.Key = "id"
+	proxy.KeyNode = source.GetRootNode().Content[0].Content[1].Content[0]
+	for _, file := range []string{"item.yml", "list.yml", "other.yml"} {
+		path, aliases = LocateReferencedPropertyPaths(ctx, makeIndex(file, spec), proxy)
+		require.Equal(t, "$.components.schemas['One'].properties['id']", path, file)
+		require.Nil(t, aliases, file)
+	}
+	_, aliases = LocateReferencedPropertyPaths(ctx, source, proxy)
+	require.Equal(t, []string{
+		"$.components.schemas['One'].properties['id']",
+		"$.components.schemas['Two'].properties['id']",
+	}, aliases)
+}
+
 func TestLocateSchemaPropertyPaths_ExternalRefChainAliases(t *testing.T) {
 	dir := t.TempDir()
 	specPath := filepath.Join(dir, "openapi.yaml")

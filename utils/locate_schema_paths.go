@@ -138,8 +138,9 @@ func LocateReferencedPropertyPaths(ctx model.RuleFunctionContext, owner *index.S
 	if len(paths) < 2 {
 		return declared, nil
 	}
-	// Keep indirect uses too, but ignore a malformed proxy path when a key
-	// contains a quote. The source nodes supply the escaped form.
+	// Doctor writes literal keys. Escape backslashes before parsing so a
+	// property such as project\name cannot turn into a second path with a newline.
+	declared = strings.ReplaceAll(declared, `\`, `\\`)
 	return buildStablePrimaryAndPaths(canonicalSchemaPath(declared, true), paths)
 }
 
