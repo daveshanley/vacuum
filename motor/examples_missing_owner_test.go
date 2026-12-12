@@ -258,8 +258,8 @@ paths:
 	}, got)
 }
 
-// The list caches the schema as array items. All responses on /beta use
-// the same project property, so one finding must retain each path once.
+// The list caches the schema as array items. The other responses use the
+// same project property, so one finding must retain each path once.
 func TestExamplesMissing_CachedPropertyKeepsDeclaration(t *testing.T) {
 	dir, path, spec := writeExternalMediaTypeFixture(t, "", false)
 	spec = append(spec, `        default:
@@ -267,6 +267,11 @@ func TestExamplesMissing_CachedPropertyKeepsDeclaration(t *testing.T) {
     post:
       responses:
         default:
+          $ref: beta.yaml
+  /team's-project:
+    get:
+      responses:
+        '200':
           $ref: beta.yaml
 `...)
 	require.NoError(t, os.WriteFile(path, spec, 0o644))
@@ -309,6 +314,7 @@ content:
 		assert.Equal(t, 6, result.Origin.Line)
 		assert.Equal(t, "project", result.StartNode.Value)
 		want := []string{
+			`$.paths["/team's-project"].get.responses['200'].content['application/json'].schema.properties['project']`,
 			"$.paths['/beta'].get.responses['200'].content['application/json'].schema.properties['project']",
 			"$.paths['/beta'].get.responses['default'].content['application/json'].schema.properties['project']",
 			"$.paths['/beta'].post.responses['default'].content['application/json'].schema.properties['project']",

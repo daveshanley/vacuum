@@ -20,6 +20,8 @@ func TestResultPathPreservesLiteralKeys(t *testing.T) {
 
 func TestCanonicalSchemaPathForReferenceAliases(t *testing.T) {
 	for input, want := range map[string]string{
+		"$.paths['/foo'].get.callbacks.Alias.simple.post":       "$.paths['/foo'].get.callbacks['Alias']['simple'].post",
+		"$.paths['/team's-project'].get":                        "",
 		"$.paths['/a.responses.default'].get.responses.default": "$.paths['/a.responses.default'].get.responses['default']",
 		"$.components.responses.Shared":                         "$.components.responses['Shared']",
 		"$.components.requestBodies.Shared":                     "$.components.requestBodies['Shared']",

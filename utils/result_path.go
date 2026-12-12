@@ -53,7 +53,10 @@ func CanonicalSchemaPath(path string) string {
 	if !strings.Contains(path, ".components.schemas.") && !strings.Contains(path, ".properties.") && !strings.Contains(path, ".patternProperties.") {
 		return path
 	}
-	return canonicalSchemaPath(path, false)
+	if canonical := canonicalSchemaPath(path, false); canonical != "" {
+		return canonical
+	}
+	return path
 }
 
 // Reference paths also contain OpenAPI map keys. Match Doctor's bracket
@@ -61,27 +64,33 @@ func CanonicalSchemaPath(path string) string {
 func canonicalSchemaPath(path string, reference bool) string {
 	parsed, err := jsonpath.NewPath(path)
 	if err != nil || !parsed.IsSingular() {
-		return path
+		return ""
 	}
 	segments, err := parsed.GetSegmentInfo()
 	if err != nil {
-		return path
+		return ""
 	}
 	normalized := "$"
 	previousIsMapKey := false
+	callbackExpression := false
 	for i, segment := range segments {
 		if segment.Kind == jsonpath.SegmentKindArrayIndex {
 			previousIsMapKey = false
+			callbackExpression = false
 			normalized = AppendResultPathIndex(normalized, int(segment.Index))
 			continue
 		}
-		mapKey := i == 2 && segments[0].Key == "components" && (reference || segments[1].Key == "schemas")
+		mapKey := callbackExpression || (i == 2 && segments[0].Key == "components" && (reference || segments[1].Key == "schemas"))
+		callbackExpression = false
 		// A component named "headers" must leave its own fields in dot notation.
 		if i > 0 && !previousIsMapKey {
 			switch segments[i-1].Key {
 			case "properties", "patternProperties":
 				mapKey = true
-			case "responses", "headers", "webhooks", "callbacks", "content", "encoding":
+			case "callbacks":
+				// The callback name and the expression below it are both keys.
+				mapKey, callbackExpression = reference, reference
+			case "responses", "headers", "webhooks", "content", "encoding":
 				mapKey = reference
 			}
 		}
