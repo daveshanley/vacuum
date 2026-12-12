@@ -24,6 +24,8 @@ func TestCanonicalSchemaPathForReferenceAliases(t *testing.T) {
 		"$.components.responses.Shared":                         "$.components.responses['Shared']",
 		"$.components.requestBodies.Shared":                     "$.components.requestBodies['Shared']",
 		"$.components.schemas.Shared.properties.id":             "$.components.schemas['Shared'].properties['id']",
+		"$.components.responses.headers.content":                "$.components.responses['headers'].content",
+		"$.webhooks.responses.post.responses.default":           "$.webhooks['responses'].post.responses['default']",
 	} {
 		require.Equal(t, want, canonicalSchemaPath(input, true))
 	}
@@ -35,6 +37,7 @@ func TestCanonicalSchemaPathPreservesLiteralKeys(t *testing.T) {
 	}
 	require.Equal(t, "$.components.schemas['Thing'].properties['name']", CanonicalSchemaPath("$.components.schemas.Thing.properties.name"))
 	require.Equal(t, "$.components.schemas['Thing'].allOf[0].patternProperties['name']", CanonicalSchemaPath("$.components.schemas.Thing.allOf[0].patternProperties.name"))
+	require.Equal(t, "$.components.schemas['properties'].properties['properties'].type", CanonicalSchemaPath("$.components.schemas.properties.properties.properties.type"))
 	require.Equal(t, "$.components.schemas.*", CanonicalSchemaPath("$.components.schemas.*"))
 	require.Equal(t, "invalid[", CanonicalSchemaPath("invalid["))
 }
