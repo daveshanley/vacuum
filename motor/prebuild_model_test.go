@@ -59,28 +59,44 @@ paths:
 	assert.False(t, prebuildV3Model(doc, "", stopped).built)
 }
 
-func TestRuleSetRunsFunction(t *testing.T) {
+func TestRuleSetRunsRootFunction(t *testing.T) {
 	recommended := rulesets.BuildDefaultRuleSets().GenerateOpenAPIRecommendedRuleSet()
-	assert.True(t, ruleSetRunsFunction(recommended, model.OAS3, "oasDocumentSchema"))
-	assert.False(t, ruleSetRunsFunction(recommended, model.OAS3, "noSuchFunction"))
-	assert.False(t, ruleSetRunsFunction(nil, model.OAS3, "oasDocumentSchema"))
+	assert.True(t, ruleSetRunsRootFunction(recommended, model.OAS3, "oasDocumentSchema"))
+	assert.False(t, ruleSetRunsRootFunction(recommended, model.OAS3, "noSuchFunction"))
+	assert.False(t, ruleSetRunsRootFunction(nil, model.OAS3, "oasDocumentSchema"))
 
 	// the OAS2 schema rule runs the same function, but rule execution filters it out of an OAS3 run.
 	oas2 := rulesets.GetOAS2SchemaRule()
 	oas2Only := &rulesets.RuleSet{Rules: map[string]*model.Rule{oas2.Id: oas2}}
-	assert.False(t, ruleSetRunsFunction(oas2Only, model.OAS3, "oasDocumentSchema"))
-	assert.True(t, ruleSetRunsFunction(oas2Only, model.OAS2, "oasDocumentSchema"))
+	assert.False(t, ruleSetRunsRootFunction(oas2Only, model.OAS3, "oasDocumentSchema"))
+	assert.True(t, ruleSetRunsRootFunction(oas2Only, model.OAS2, "oasDocumentSchema"))
 
 	listed := &rulesets.RuleSet{Rules: map[string]*model.Rule{
-		"custom": {Then: []any{map[string]any{"function": "truthy"}, map[string]any{"function": "oasDocumentSchema"}}},
+		"custom": {Given: "$", Then: []any{map[string]any{"function": "truthy"}, map[string]any{"function": "oasDocumentSchema"}}},
 	}}
-	assert.True(t, ruleSetRunsFunction(listed, model.OAS3, "oasDocumentSchema"))
+	assert.True(t, ruleSetRunsRootFunction(listed, model.OAS3, "oasDocumentSchema"))
 
 	withNil := &rulesets.RuleSet{Rules: map[string]*model.Rule{
 		"removed": nil,
-		"custom":  {Then: map[string]any{"function": "truthy"}},
+		"custom":  {Given: "$", Then: map[string]any{"function": "truthy"}},
 	}}
-	assert.False(t, ruleSetRunsFunction(withNil, model.OAS3, "oasDocumentSchema"))
+	assert.False(t, ruleSetRunsRootFunction(withNil, model.OAS3, "oasDocumentSchema"))
+}
+
+func TestDocumentSchema_UnmatchedSelectorKeepsJSONLazy(t *testing.T) {
+	rule := rulesets.GetOAS3SchemaRule()
+	rule.Given = "$['x-validate-schema']"
+	run := ApplyRulesToRuleSet(&RuleSetExecution{
+		Spec:        []byte("openapi: 3.1.0\ninfo: {title: Test, version: '1'}\npaths: {}\n"),
+		RuleSet:     &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}},
+		SilenceLogs: true,
+	})
+	defer run.ReleaseOwnedResources()
+	require.Empty(t, run.Errors)
+	require.Empty(t, run.Results)
+	info := run.unresolvedDoc.GetSpecInfo()
+	assert.Nil(t, info.SpecJSONBytes)
+	assert.Nil(t, info.SpecJSON)
 }
 
 func TestPrepareDocumentSchema(t *testing.T) {
@@ -99,4 +115,6 @@ func TestPrepareDocumentSchema(t *testing.T) {
 	assert.False(t, prepareDocumentSchema(oas2Only, ExecutionOptions{}, oas3))
 	oas2Only.SpecFormat = model.OAS2
 	assert.True(t, prepareDocumentSchema(oas2Only, ExecutionOptions{}, oas3), "the format override decides")
+	oas2.Resolved = true
+	assert.True(t, prepareDocumentSchema(oas2Only, ExecutionOptions{}, oas3), "resolved rules still read the unresolved document by default")
 }
