@@ -24,12 +24,14 @@ func TestExamplesMissing_MediaTypeKeepsAuthoredFile(t *testing.T) {
 	for _, variant := range []struct {
 		name       string
 		betaPrefix string
+		referenced bool
 	}{
 		{name: "matching lines"},
+		{name: "referenced media at matching lines", referenced: true},
 		{name: "different lines", betaPrefix: strings.Repeat("\n", 9)},
 	} {
 		t.Run(variant.name, func(t *testing.T) {
-			dir, specPath, specBytes := writeExternalMediaTypeFixture(t, variant.betaPrefix)
+			dir, specPath, specBytes := writeExternalMediaTypeFixture(t, variant.betaPrefix, variant.referenced)
 			rule := rulesets.GetOAS3ExamplesMissingRule()
 			ruleSet := &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}
 
@@ -54,6 +56,7 @@ func TestExamplesMissing_MediaTypeKeepsAuthoredFile(t *testing.T) {
 					require.NotNil(t, result.Origin, "iteration %d: %s", i, result.Path)
 					got = append(got, result.Path+" -> "+filepath.Base(result.Origin.AbsoluteLocation))
 				}
+				results.ReleaseOwnedResources()
 				sort.Strings(got)
 				assert.Equal(t, []string{
 					"$.paths['/alpha'].get.responses['200'].content['application/json'] -> alpha.yaml",
@@ -64,10 +67,15 @@ func TestExamplesMissing_MediaTypeKeepsAuthoredFile(t *testing.T) {
 	}
 }
 
-func writeExternalMediaTypeFixture(t *testing.T, betaPrefix string) (string, string, []byte) {
+func writeExternalMediaTypeFixture(t *testing.T, betaPrefix string, referenced bool) (string, string, []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	response := func(name string) string {
+		if referenced {
+			target := name + "-media.yaml"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, target), []byte("\n\n\nschema:\n  type: object\n"), 0o644))
+			return "description: " + name + " result\ncontent:\n  application/json:\n    $ref: " + target + "\n"
+		}
 		return "description: " + name + " result\ncontent:\n  application/json:\n    schema:\n      type: object\n" +
 			"      description: " + name + " schema\n"
 	}
@@ -95,6 +103,9 @@ paths:
         '200':
           $ref: beta.yaml
 `)
+	if referenced {
+		specBytes = []byte(strings.Replace(string(specBytes), "3.0.3", "3.2.0", 1))
+	}
 	require.NoError(t, os.WriteFile(specPath, specBytes, 0o644))
 	return dir, specPath, specBytes
 }
@@ -245,4 +256,103 @@ paths:
 		"$.paths['/pets'].get.responses['200'].content['application/json'] -> root.yml:11",
 		"$.paths['/pets'].get.responses['201'].content['application/xml'] -> props.yml:12",
 	}, got)
+}
+
+// Both responses reference one schema. The cached array item is a different
+// placement from the project property reported by the second response.
+func TestExamplesMissing_CachedPropertyKeepsDeclaration(t *testing.T) {
+	dir, path, spec := writeExternalMediaTypeFixture(t, "", false)
+	for file, body := range map[string]string{
+		"alpha.yaml": `description: list
+content:
+  application/json:
+    schema:
+      type: array
+      items:
+        $ref: project.yaml
+`,
+		"beta.yaml": `description: one
+content:
+  application/json:
+    schema:
+      properties:
+        project:
+          $ref: project.yaml
+`,
+		"project.yaml": "type: object\nproperties:\n  value:\n    type: string\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(body), 0o644))
+	}
+	rule := rulesets.GetOAS3ExamplesMissingRule()
+	results := ApplyRulesToRuleSet(&RuleSetExecution{
+		RuleSet: &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}},
+		Spec:    spec, SpecFileName: path, Base: dir, AllowLookup: true, SilenceLogs: true,
+	})
+	defer results.ReleaseOwnedResources()
+	require.Empty(t, results.Errors)
+	var found int
+	for _, result := range results.Results {
+		if result.Message != model.GetStringTemplates().BuildMissingExampleMessage("project") {
+			continue
+		}
+		found++
+		require.NotNil(t, result.Origin)
+		assert.Equal(t, "beta.yaml", filepath.Base(result.Origin.AbsoluteLocation))
+		assert.Equal(t, 6, result.Origin.Line)
+		assert.Equal(t, "project", result.StartNode.Value)
+		assert.Equal(t, "$.paths['/beta'].get.responses['200'].content['application/json'].schema.properties['project']", result.Path)
+	}
+	require.Equal(t, 1, found)
+}
+
+func TestExamplesMissing_DeclaredPropertyPrecedesAliases(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "openapi.yaml")
+	spec := []byte(`openapi: 3.0.3
+info: {title: Projects, version: '1'}
+paths:
+  /alpha:
+    get:
+      responses:
+        '200':
+          description: List
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: 'project.yaml#/project'
+  /beta:
+    get:
+      responses:
+        '200':
+          description: One
+          content:
+            application/json:
+              schema:
+                properties:
+                  project:
+                    $ref: 'project.yaml#/project'
+`)
+	require.NoError(t, os.WriteFile(path, spec, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "project.yaml"), []byte("project:\n  type: object\n"), 0o644))
+	rule := rulesets.GetOAS3ExamplesMissingRule()
+	results := ApplyRulesToRuleSet(&RuleSetExecution{
+		RuleSet: &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}},
+		Spec:    spec, SpecFileName: path, Base: dir, AllowLookup: true, SilenceLogs: true,
+	})
+	defer results.ReleaseOwnedResources()
+	require.Empty(t, results.Errors)
+	for _, result := range results.Results {
+		if result.Message == model.GetStringTemplates().BuildMissingExampleMessage("project") {
+			const declared = "$.paths['/beta'].get.responses['200'].content['application/json'].schema.properties['project']"
+			assert.Equal(t, declared, result.Path)
+			assert.Equal(t, []string{
+				declared,
+				"$.paths['/alpha'].get.responses['200'].content['application/json'].schema.items",
+			}, result.Paths)
+			return
+		}
+	}
+	t.Fatal("missing project finding")
 }
