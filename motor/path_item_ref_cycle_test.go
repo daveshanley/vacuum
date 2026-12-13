@@ -37,5 +37,9 @@ paths:
 	for _, r := range results.Results {
 		assert.NotNil(t, r.StartNode, "result %q has no start node", r.Message)
 		assert.NotNil(t, r.EndNode, "result %q has no end node", r.Message)
+		// the resolving error keeps its own node, so it is not repeated at 1:1
+		if r.RuleId == "resolving-references" {
+			assert.False(t, r.StartNode.Line == 1 && r.StartNode.Column == 1, "result %q fell back to 1:1", r.Message)
+		}
 	}
 }

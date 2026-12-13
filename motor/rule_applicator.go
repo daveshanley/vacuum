@@ -1415,6 +1415,10 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 				res.EndNode = vacuumUtils.BuildEndNode(idxError.KeyNode)
 				res.Message = idxError.Error()
 				res.Path = idxError.Path
+			} else if resErr := (*index.ResolvingError)(nil); errors.As(er, &resErr) {
+				res.StartNode = resErr.Node
+				res.EndNode = vacuumUtils.BuildEndNode(resErr.Node)
+				res.Path = resErr.Path
 			}
 			if res.StartNode == nil {
 				res.StartNode = utils.CreateStringNode("")
