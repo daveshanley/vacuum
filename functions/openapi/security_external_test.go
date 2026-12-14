@@ -20,10 +20,11 @@ import (
 func TestSecurityRequirementIssue1056(t *testing.T) {
 	for _, tc := range []struct {
 		name, requirement, version, self string
-		missing, named                   bool
+		missing, named, requireLoaded    bool
 	}{
 		{name: "named alias", requirement: "ApiKey"},
 		{name: "external URI", requirement: "./security.json#/components/securitySchemes/ApiKey"},
+		{name: "external URI with complete inputs", requirement: "./security.json#/components/securitySchemes/ApiKey", requireLoaded: true},
 		{name: "dot segments", requirement: "./unused/../security.json#/components/securitySchemes/ApiKey"},
 		{name: "encoded fragment", requirement: "security.json#/%63omponents/securitySchemes/%41piKey"},
 		{name: "missing scheme", requirement: "security.json#/components/securitySchemes/Missing", missing: true},
@@ -33,7 +34,8 @@ func TestSecurityRequirementIssue1056(t *testing.T) {
 		{name: "query differs is unverified", requirement: "security.json?v=2#/components/securitySchemes/ApiKey"},
 		{name: "not loaded is unverified", requirement: "unloaded.json#/components/securitySchemes/ApiKey"},
 		{name: "remote not loaded is unverified", requirement: "https://example.test/security.json#/components/securitySchemes/ApiKey"},
-		{name: "name precedence", requirement: "unloaded.json#/components/securitySchemes/ApiKey", named: true},
+		{name: "remote not loaded with complete inputs", requirement: "https://example.test/security.json#/components/securitySchemes/ApiKey", requireLoaded: true, missing: true},
+		{name: "name precedence", requirement: "unloaded.json#/components/securitySchemes/ApiKey", named: true, requireLoaded: true},
 		{name: "target self", requirement: "https://example.test/security.json#/components/securitySchemes/ApiKey", self: "https://example.test/security.json"},
 		{name: "target self overrides retrieval is unverified", requirement: "security.json#/components/securitySchemes/ApiKey", self: "https://example.test/security.json"},
 		{name: "3.0 rejects URI", requirement: "security.json#/components/securitySchemes/ApiKey", version: "3.0.3", missing: true},
@@ -89,6 +91,9 @@ components:
 				built, err := doc.BuildV3Model()
 				require.NoError(t, err)
 				ctx := model.RuleFunctionContext{Index: built.Index, Document: doc, SpecInfo: doc.GetSpecInfo(), Rule: &model.Rule{Id: "oas3-operation-security-defined"}}
+				if tc.requireLoaded {
+					ctx.Options = map[string]any{"requireLoadedDocuments": true}
+				}
 				results := (OperationSecurityDefined{}).RunRule(doc.GetSpecInfo().RootNode.Content, ctx)
 				if tc.missing {
 					require.Len(t, results, 1)
