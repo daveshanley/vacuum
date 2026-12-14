@@ -237,26 +237,48 @@ func (i *NodePathIndex) indexCompactNode(node *yaml.Node, position int) bool {
 	case yaml.MappingNode:
 		for j := len(node.Content)/2 - 1; j >= 0; j-- {
 			key, value := node.Content[2*j], node.Content[2*j+1]
+			if i.ambiguous != nil {
+				if len(key.Content) > 0 {
+					return false
+				}
+				if i.ambiguous[key] && i.ambiguous[value] {
+					continue
+				}
+			}
+			before := len(i.positions)
 			child := len(i.segments)
 			i.segments = append(i.segments, nodePathSegment{position, AppendResultPathSegment("", key.Value)})
 			if !i.indexCompactNode(value, child) {
 				return false
 			}
-			if i.ambiguous != nil && len(key.Content) > 0 {
-				return false
-			}
 			i.recordCompact(key, child)
+			i.discardUnusedSegment(before)
 		}
 	case yaml.SequenceNode:
 		for j := len(node.Content) - 1; j >= 0; j-- {
+			if i.ambiguous != nil && i.ambiguous[node.Content[j]] {
+				continue
+			}
+			before := len(i.positions)
 			child := len(i.segments)
 			i.segments = append(i.segments, nodePathSegment{position, AppendResultPathIndex("", j)})
 			if !i.indexCompactNode(node.Content[j], child) {
 				return false
 			}
+			i.discardUnusedSegment(before)
 		}
 	}
 	return true
+}
+
+// Resolved wrappers can share all their children. If this edge added no
+// positions, its suffix was only needed to check for ambiguity.
+func (i *NodePathIndex) discardUnusedSegment(before int) {
+	if len(i.positions) == before {
+		last := len(i.segments) - 1
+		i.segments[last] = nodePathSegment{}
+		i.segments = i.segments[:last]
+	}
 }
 
 // Every descendant of a node reached through two paths has at least

@@ -91,20 +91,42 @@ func TestSwaggerPathComplexKeys(t *testing.T) {
 	require.Equal(t, "$[1][0]", path)
 }
 
-func BenchmarkSwaggerPathSharedDefinitions(b *testing.B) {
-	definition := &yaml.Node{Kind: yaml.MappingNode}
-	for i := range 32 {
-		definition.Content = append(definition.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: fmt.Sprintf("property%d", i)}, &yaml.Node{Kind: yaml.ScalarNode, Value: "string"})
+func TestSwaggerPathResolvedWrappers(t *testing.T) {
+	for _, kind := range []yaml.Kind{yaml.MappingNode, yaml.SequenceNode} {
+		const wrappers, width = 64, 32
+		root := swaggerWrappedDefinitions(kind, wrappers, width)
+		idx := checkSwaggerPaths(t, root)
+		// keep the root, one path per wrapper and the last path per member
+		require.Len(t, idx.segments, 1+wrappers+width)
+		require.Less(t, cap(idx.segments), wrappers*width)
+	}
+}
+
+func swaggerWrappedDefinitions(kind yaml.Kind, wrappers, width int) *yaml.Node {
+	definition := &yaml.Node{Kind: kind}
+	for i := range width {
+		if kind == yaml.MappingNode {
+			definition.Content = append(definition.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: fmt.Sprintf("x-property%d", i)})
+		}
+		definition.Content = append(definition.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "string"})
 	}
 	root := &yaml.Node{Kind: yaml.MappingNode}
-	for i := range 64 {
-		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: fmt.Sprintf("/pets/%d", i)}, definition)
+	for i := range wrappers {
+		// libopenapi resolves references by sharing the target's Content slice.
+		wrapper := *definition
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: fmt.Sprintf("/pets/%d", i)}, &wrapper)
 	}
+	return root
+}
+
+func BenchmarkSwaggerPathSharedDefinitions(b *testing.B) {
+	root := swaggerWrappedDefinitions(yaml.MappingNode, 64, 32)
+	property := root.Content[1].Content[1]
 	ctx := swaggerPathContext()
 	b.ReportAllocs()
 	for b.Loop() {
 		idx := NodePathIndexForContext(ctx, root)
-		if _, unique := idx.LookupUnique(definition.Content[1]); unique {
+		if _, unique := idx.LookupUnique(property); unique {
 			b.Fatal("shared property has a unique location")
 		}
 	}
