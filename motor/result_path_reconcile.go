@@ -83,28 +83,34 @@ func populateResultOrigins(
 		cacheRolodex = resolvedRolodex
 	}
 	nodeOwnerCache := buildNodeOwnerCache(cacheRolodex)
+	if cacheRolodex != resolvedRolodex {
+		addResolvedOwners(results, resolvedRolodex, nodeOwnerCache)
+	}
 	fallbackOrigins := make(map[*yaml.Node]*index.NodeOrigin)
 	rootPath := ""
 	if rootIdx := resolvedRolodex.GetRootIndex(); rootIdx != nil {
 		rootPath = rootIdx.GetSpecAbsolutePath()
+	}
+	ownedOrigin := func(node *yaml.Node, ownerIdx *index.SpecIndex) *index.NodeOrigin {
+		absLoc := ownerIdx.GetSpecAbsolutePath()
+		if rootPath != "" && absLoc == rootPath {
+			absLoc = specFileName
+		}
+		return &index.NodeOrigin{
+			Node:             node,
+			Line:             node.Line,
+			Column:           node.Column,
+			AbsoluteLocation: absLoc,
+			Index:            ownerIdx,
+		}
 	}
 	for i := range results {
 		if results[i].Origin != nil || results[i].StartNode == nil {
 			continue
 		}
 		var origin *index.NodeOrigin
-		if ownerIdx, ok := nodeOwnerCache[results[i].StartNode]; ok {
-			absLoc := ownerIdx.GetSpecAbsolutePath()
-			if rootPath != "" && absLoc == rootPath {
-				absLoc = specFileName
-			}
-			origin = &index.NodeOrigin{
-				Node:             results[i].StartNode,
-				Line:             results[i].StartNode.Line,
-				Column:           results[i].StartNode.Column,
-				AbsoluteLocation: absLoc,
-				Index:            ownerIdx,
-			}
+		if ownerIdx := nodeOwnerCache[results[i].StartNode]; ownerIdx != nil {
+			origin = ownedOrigin(results[i].StartNode, ownerIdx)
 		} else {
 			// Root-level JS findings can share a node absent from the owner cache.
 			// Cache misses too, so each distinct node is looked up only once here.
@@ -124,6 +130,46 @@ func populateResultOrigins(
 		}
 		if origin != nil {
 			results[i].Origin = origin
+		}
+	}
+}
+
+// Resolved rules use a separate parse. Group missing pointers by position so
+// each file is checked once for all findings at the same line and column.
+func addResolvedOwners(results []model.RuleFunctionResult, rolodex *index.Rolodex, owners map[*yaml.Node]*index.SpecIndex) {
+	positions := make(map[resultPathPosition]int)
+	for i := range results {
+		node := results[i].StartNode
+		if node == nil || results[i].Origin != nil {
+			continue
+		}
+		if _, seen := owners[node]; !seen {
+			owners[node] = nil
+			positions[resultPathPosition{node.Line, node.Column}]++
+		}
+	}
+	if len(positions) == 0 {
+		return
+	}
+	indexes := rolodex.GetIndexes()
+	root := rolodex.GetRootIndex()
+	for pos, remaining := range positions {
+		match := func(idx *index.SpecIndex) {
+			for _, candidate := range vacuumUtils.IndexedNodesAt(idx, pos.line, pos.column) {
+				if owner, wanted := owners[candidate]; wanted && owner == nil {
+					owners[candidate] = idx
+					remaining--
+				}
+			}
+		}
+		if root != nil {
+			match(root)
+		}
+		for _, idx := range indexes {
+			if remaining == 0 {
+				break
+			}
+			match(idx)
 		}
 	}
 }

@@ -237,6 +237,17 @@ func (f OpenAPIErrorFormatter) formatFalseSchema(ctx ErrorContext) string {
 // There are at most 4 entries (2.0, 3.0, 3.1, 3.2) so a sync.Map is ideal.
 var oasSchemaCache sync.Map
 
+// PrepareDocumentSchemaValidation compiles the OpenAPI meta-schema and builds the document's JSON view ahead of the
+// document schema rule, so that work can overlap the model build. The rule reads both from their caches; calling
+// this has no other effect.
+func PrepareDocumentSchemaValidation(info *datamodel.SpecInfo) {
+	if info == nil || info.SpecType == "" {
+		return
+	}
+	_, _ = getOrCompileOASSchema(info.APISchema, info.VersionNumeric)
+	_, _, _ = specJSONForRead(info)
+}
+
 func getOrCompileOASSchema(apiSchema string, version float32) (*jsonschema.Schema, error) {
 	if cached, ok := oasSchemaCache.Load(version); ok {
 		return cached.(*jsonschema.Schema), nil

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -339,6 +340,8 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 					return NewInputError("failed to parse specification '%s'", specFile)
 				}
 
+				writeExecutionErrors(cmd.ErrOrStderr(), specFile, ruleset.Errors)
+
 				resultSet := model.NewRuleResultSet(ruleset.Results)
 				resultSet.SortResultsByLineNumber()
 
@@ -486,4 +489,15 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 	cmd.Flags().String("output-dir", "", "Directory to write report files to (default: current directory)")
 	return cmd
 
+}
+
+// writeExecutionErrors writes one warning line per rule execution error, such as a rule timeout. The Spectral
+// report holds findings only, so without this a rule that did not finish leaves no trace. Warnings go to w
+// (stderr) so the report on stdout stays valid JSON.
+func writeExecutionErrors(w io.Writer, specFile string, errs []error) {
+	for _, err := range errs {
+		if err != nil {
+			_, _ = fmt.Fprintf(w, "Warning: %s: %v\n", specFile, err)
+		}
+	}
 }

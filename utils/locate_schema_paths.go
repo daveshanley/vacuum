@@ -5,10 +5,13 @@ package utils
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/daveshanley/vacuum/model"
 	"github.com/pb33f/doctor/model/high/v3"
 	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/libopenapi/datamodel/high"
+	"github.com/pb33f/libopenapi/datamodel/low"
 	"github.com/pb33f/libopenapi/index"
 )
 
@@ -61,7 +64,11 @@ func LocateSchemaPropertyPaths(
 			lookupCompleted = true
 		}
 		if err == nil && locatedObjects != nil && len(locatedObjects) > 0 {
+			ownRoot := schemaRootForOwnNodes(schema, keyNode, valueNode)
 			for _, obj := range locatedObjects {
+				if ownRoot != nil && modelRootNode(obj) != ownRoot {
+					continue
+				}
 				locatedPaths = append(locatedPaths, obj.GenerateJSONPath())
 			}
 		}
@@ -94,6 +101,82 @@ func LocateSchemaPropertyPaths(
 		})
 	}
 	return primaryPath, allPaths
+}
+
+// LocateReferencedPropertyPaths returns the declared property path and its
+// aliases when several operations reference the containing file directly.
+func LocateReferencedPropertyPaths(ctx model.RuleFunctionContext, owner *index.SpecIndex, proxy *v3.SchemaProxy) (string, []string) {
+	if proxy == nil {
+		return "", nil
+	}
+	declared := proxy.GenerateJSONPath()
+	if ctx.Index == nil || owner == nil || owner == ctx.Index {
+		return declared, nil
+	}
+	file := owner.GetSpecAbsolutePath()
+	if file == "" || ctx.Index.GetAllReferences()[file] == nil {
+		return declared, nil
+	}
+	refs := repeatedFileReferences(ctx)[file]
+	if len(refs) < 2 {
+		return declared, nil
+	}
+	suffix, ok := NodePathIndexForContext(ctx, owner.GetRootNode()).Lookup(proxy.KeyNode)
+	if !ok {
+		return declared, nil
+	}
+	suffix = strings.TrimPrefix(suffix, "$")
+	root := NodePathIndexForContext(ctx, ctx.Index.GetRootNode())
+	paths := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if path, found := root.Lookup(ref); found {
+			if alias := canonicalSchemaPath(path+suffix, true); alias != "" {
+				paths = append(paths, alias)
+			}
+		}
+	}
+	if len(paths) < 2 {
+		return declared, nil
+	}
+	// Doctor writes literal keys. Escape backslashes before parsing so a
+	// property such as project\name cannot turn into a second path with a newline.
+	declared = strings.ReplaceAll(declared, `\`, `\\`)
+	return buildStablePrimaryAndPaths(canonicalSchemaPath(declared, true), paths)
+}
+
+type fileReferencesKey struct{ source *index.SpecIndex }
+
+// Group references once per document. The index already holds one occurrence
+// of each target, so only repeated files need extra storage.
+func repeatedFileReferences(ctx model.RuleFunctionContext) map[string][]*yaml.Node {
+	build := func() map[string][]*yaml.Node {
+		refs := make(map[string][]*yaml.Node)
+		unique := ctx.Index.GetAllReferences()
+		for _, ref := range ctx.Index.GetAllSequencedReferences() {
+			if ref == nil || strings.Contains(ref.FullDefinition, "#") {
+				continue
+			}
+			file := ref.FullDefinition
+			first := unique[file]
+			if first == nil || first == ref {
+				continue
+			}
+			if refs[file] == nil {
+				refs[file] = []*yaml.Node{first.Node}
+			}
+			refs[file] = append(refs[file], ref.Node)
+		}
+		return refs
+	}
+	if ctx.SchemaPathCache == nil {
+		return build()
+	}
+	key := fileReferencesKey{ctx.Index}
+	if cached, ok := ctx.SchemaPathCache.Load(key); ok {
+		return cached.(func() map[string][]*yaml.Node)()
+	}
+	cached, _ := ctx.SchemaPathCache.LoadOrStore(key, sync.OnceValue(build))
+	return cached.(func() map[string][]*yaml.Node)()
 }
 
 func locateSchemaReferenceAliasPaths(context model.RuleFunctionContext, schema *v3.Schema) []string {
@@ -310,4 +393,46 @@ func resultPathHasPrefix(path, prefix string) bool {
 	}
 	next := path[len(prefix)]
 	return next == '.' || next == '['
+}
+
+// schemaRootForOwnNodes returns the root mapping of schema when key and value are schema's own nodes: its key and
+// value, or a field of its mapping. Only models built from that mapping are locations of schema then. doctor indexes
+// models by line number and does not index a model reached through a $ref, so without this check a lookup can return
+// a model from another file that sits on the same line. It returns nil when the nodes belong to something else.
+func schemaRootForOwnNodes(schema *v3.Schema, key, value *yaml.Node) *yaml.Node {
+	if schema == nil || schema.Value == nil || schema.Value.GoLow() == nil || key == nil {
+		return nil
+	}
+	root := schema.Value.GoLow().RootNode
+	if root == nil {
+		return nil
+	}
+	if key == schema.GetKeyNode() && value == schema.GetValueNode() {
+		return root
+	}
+	if root.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i] == key && (value == key || root.Content[i+1] == value) {
+				return root
+			}
+		}
+	}
+	return nil
+}
+
+// modelRootNode returns the root node of the low-level model behind a located doctor model, or nil.
+func modelRootNode(model v3.Foundational) *yaml.Node {
+	valued, ok := model.(v3.HasValue)
+	if !ok {
+		return nil
+	}
+	goesLow, ok := valued.GetValue().(high.GoesLowUntyped)
+	if !ok {
+		return nil
+	}
+	rooted, ok := goesLow.GoLowUntyped().(low.HasRootNode)
+	if !ok {
+		return nil
+	}
+	return rooted.GetRootNode()
 }

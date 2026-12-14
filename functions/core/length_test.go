@@ -315,6 +315,23 @@ tags:
 
 }
 
+func TestLength_RunRule_AcceptsFloatWithinBounds(t *testing.T) {
+	const path = "$.properties.price.minimum"
+	nodes, err := utils.FindNodes([]byte("properties:\n  price:\n    minimum: 5.5\n"), path)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+
+	opts := map[string]any{"min": 2, "max": 9}
+	rule := buildCoreTestRule(path, model.SeverityError, "length", "", opts)
+	ctx := buildCoreTestContextFromRule(model.CastToRuleAction(rule.Then), rule)
+	ctx.Given = path
+
+	results := (Length{}).RunRule(nodes, ctx)
+	if len(results) != 0 {
+		t.Fatalf("expected 5.5 to pass bounds 2 through 9, got %q", results[0].Message)
+	}
+}
+
 func TestLength_RunRule_EmptyRuleActionField_Min(t *testing.T) {
 
 	sampleYaml := `
