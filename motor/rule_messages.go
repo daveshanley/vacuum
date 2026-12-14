@@ -163,10 +163,6 @@ func ruleMessageNeedsLocation(message string) bool {
 	return strings.Contains(message, "{{property}}") || strings.Contains(message, "{{path}}") || strings.Contains(message, "{{value}}")
 }
 
-func messagePathIndex(root *yaml.Node, cache *sync.Map) *vacuumUtils.NodePathIndex {
-	return vacuumUtils.NodePathIndexForContext(model.RuleFunctionContext{SchemaPathCache: cache}, root)
-}
-
 type messageMappingIndexKey struct{ node *yaml.Node }
 
 // Index only mapping objects reached by a value lookup. This also handles

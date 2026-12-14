@@ -1991,7 +1991,7 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 			}
 			if templated {
 				if len(results) > 0 && messagePaths == nil && ruleMessageNeedsLocation(ctx.rule.Message) {
-					messagePaths = messagePathIndex(ctx.specNode, ctx.schemaPathCache)
+					messagePaths = vacuumUtils.NodePathIndexForContext(invocation, ctx.specNode)
 				}
 				formatRuleMessages(ctx, ruleAction, selected, results, messagePaths, invocation.KeyTargetPath)
 			}

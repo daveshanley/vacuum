@@ -107,18 +107,39 @@ func NodePathIndexForContext(context model.RuleFunctionContext, root *yaml.Node)
 	if root == nil {
 		return nil
 	}
-	if context.SchemaPathCache == nil {
-		return buildNodePathIndexForContract(root, context.Contract)
+	// Both representations have the same lookup semantics. Keep one index
+	// per root and contract even when a caller omits SpecInfo.
+	contract := context.Contract
+	swagger := contract == model.NativeContract && context.SpecInfo != nil && context.SpecInfo.SpecFormat == model.OAS2
+	build := func() *NodePathIndex {
+		if !swagger {
+			return buildNodePathIndexForContract(root, contract)
+		}
+		return buildSwaggerPathIndex(root)
 	}
-
-	key := nodePathIndexCacheKey{root: root, contract: context.Contract}
+	if context.SchemaPathCache == nil {
+		return build()
+	}
+	key := nodePathIndexCacheKey{root: root, contract: contract}
 	if cached, ok := context.SchemaPathCache.Load(key); ok {
 		return cached.(func() *NodePathIndex)()
 	}
-
-	build := sync.OnceValue(func() *NodePathIndex { return buildNodePathIndexForContract(root, context.Contract) })
-	cached, _ := context.SchemaPathCache.LoadOrStore(key, build)
+	cached, _ := context.SchemaPathCache.LoadOrStore(key, sync.OnceValue(build))
 	return cached.(func() *NodePathIndex)()
+}
+
+func buildSwaggerPathIndex(root *yaml.Node) *NodePathIndex {
+	index := &NodePathIndex{
+		positions: make(map[*yaml.Node]int),
+		segments:  make([]nodePathSegment, 1),
+		ambiguous: make(map[*yaml.Node]bool),
+	}
+	if !index.indexCompactNode(root, 0) {
+		// A complex key can also appear as a value. Only the value occurrence
+		// indexes its children, so leave this case to the general traversal.
+		return BuildNodePathIndex(root)
+	}
+	return index
 }
 
 // nodePathSegment shares the prefix of a path with its parent. Index zero is $.
@@ -131,9 +152,8 @@ func buildNodePathIndexForContract(root *yaml.Node, contract model.Contract) *No
 	if contract != model.OpenLintV1Draft {
 		return BuildNodePathIndex(root)
 	}
-	// A resolved graph can reuse a large subtree at many paths. Keep the
-	// original index for those graphs; compact segments would retain every
-	// occurrence even though lookups only use the last path for each node.
+	// The OpenLint contract uses compact storage only for trees.
+	// Repeated pointers keep the original full-path traversal.
 	positions := make(map[*yaml.Node]int)
 	segments := 0
 	var count func(*yaml.Node) bool
@@ -187,29 +207,74 @@ func (i *NodePathIndex) compactPath(position int) string {
 	return path.String()
 }
 
-func (i *NodePathIndex) indexCompactNode(node *yaml.Node, position int) {
-	if node == nil {
-		return
+// Walk backwards so a shared node's first visit selects the last path
+// recorded by the full index. OpenLint trees have no repeated pointers.
+func (i *NodePathIndex) recordCompact(node *yaml.Node, position int) bool {
+	if i.ambiguous != nil {
+		if previous, seen := i.positions[node]; seen {
+			if !i.ambiguous[node] && previous != position && i.compactPath(previous) != i.compactPath(position) {
+				i.markShared(node)
+			}
+			return false
+		}
 	}
 	i.positions[node] = position
+	return true
+}
+
+// indexCompactNode returns false when a shared graph requires the full index.
+func (i *NodePathIndex) indexCompactNode(node *yaml.Node, position int) bool {
+	if node == nil || !i.recordCompact(node, position) {
+		return true
+	}
 	switch node.Kind {
 	case yaml.DocumentNode:
-		for _, child := range node.Content {
-			i.indexCompactNode(child, position)
+		for j := len(node.Content) - 1; j >= 0; j-- {
+			if !i.indexCompactNode(node.Content[j], position) {
+				return false
+			}
 		}
 	case yaml.MappingNode:
-		for j := 0; j+1 < len(node.Content); j += 2 {
-			key, value := node.Content[j], node.Content[j+1]
+		for j := len(node.Content)/2 - 1; j >= 0; j-- {
+			key, value := node.Content[2*j], node.Content[2*j+1]
 			child := len(i.segments)
 			i.segments = append(i.segments, nodePathSegment{position, AppendResultPathSegment("", key.Value)})
-			i.positions[key] = child
-			i.indexCompactNode(value, child)
+			if !i.indexCompactNode(value, child) {
+				return false
+			}
+			if i.ambiguous != nil && len(key.Content) > 0 {
+				return false
+			}
+			i.recordCompact(key, child)
 		}
 	case yaml.SequenceNode:
-		for j, value := range node.Content {
+		for j := len(node.Content) - 1; j >= 0; j-- {
 			child := len(i.segments)
 			i.segments = append(i.segments, nodePathSegment{position, AppendResultPathIndex("", j)})
-			i.indexCompactNode(value, child)
+			if !i.indexCompactNode(node.Content[j], child) {
+				return false
+			}
 		}
+	}
+	return true
+}
+
+// Every descendant of a node reached through two paths has at least
+// those two paths too. Mark the subtree once without expanding it again.
+func (i *NodePathIndex) markShared(node *yaml.Node) {
+	if node == nil || i.ambiguous[node] {
+		return
+	}
+	i.ambiguous[node] = true
+	children := node.Content
+	switch node.Kind {
+	case yaml.MappingNode:
+		children = children[:len(children)/2*2]
+	case yaml.SequenceNode, yaml.DocumentNode:
+	default:
+		return
+	}
+	for _, child := range children {
+		i.markShared(child)
 	}
 }
