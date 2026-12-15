@@ -83,35 +83,93 @@ func populateResultOrigins(
 		cacheRolodex = resolvedRolodex
 	}
 	nodeOwnerCache := buildNodeOwnerCache(cacheRolodex)
+	if cacheRolodex != resolvedRolodex {
+		addResolvedOwners(results, resolvedRolodex, nodeOwnerCache)
+	}
+	fallbackOrigins := make(map[*yaml.Node]*index.NodeOrigin)
 	rootPath := ""
 	if rootIdx := resolvedRolodex.GetRootIndex(); rootIdx != nil {
 		rootPath = rootIdx.GetSpecAbsolutePath()
+	}
+	ownedOrigin := func(node *yaml.Node, ownerIdx *index.SpecIndex) *index.NodeOrigin {
+		absLoc := ownerIdx.GetSpecAbsolutePath()
+		if rootPath != "" && absLoc == rootPath {
+			absLoc = specFileName
+		}
+		return &index.NodeOrigin{
+			Node:             node,
+			Line:             node.Line,
+			Column:           node.Column,
+			AbsoluteLocation: absLoc,
+			Index:            ownerIdx,
+		}
 	}
 	for i := range results {
 		if results[i].Origin != nil || results[i].StartNode == nil {
 			continue
 		}
 		var origin *index.NodeOrigin
-		if ownerIdx, ok := nodeOwnerCache[results[i].StartNode]; ok {
-			absLoc := ownerIdx.GetSpecAbsolutePath()
-			if rootPath != "" && absLoc == rootPath {
-				absLoc = specFileName
-			}
-			origin = &index.NodeOrigin{
-				Node:             results[i].StartNode,
-				Line:             results[i].StartNode.Line,
-				Column:           results[i].StartNode.Column,
-				AbsoluteLocation: absLoc,
-				Index:            ownerIdx,
-			}
+		if ownerIdx := nodeOwnerCache[results[i].StartNode]; ownerIdx != nil {
+			origin = ownedOrigin(results[i].StartNode, ownerIdx)
 		} else {
-			origin = resolvedRolodex.FindNodeOrigin(results[i].StartNode)
-			if origin != nil && rootPath != "" && origin.AbsoluteLocation == rootPath {
-				origin.AbsoluteLocation = specFileName
+			// Root-level JS findings can share a node absent from the owner cache.
+			// Cache misses too, so each distinct node is looked up only once here.
+			var cached bool
+			origin, cached = fallbackOrigins[results[i].StartNode]
+			if !cached {
+				origin = resolvedRolodex.FindNodeOrigin(results[i].StartNode)
+				if origin != nil && rootPath != "" && origin.AbsoluteLocation == rootPath {
+					origin.AbsoluteLocation = specFileName
+				}
+				fallbackOrigins[results[i].StartNode] = origin
+			} else if origin != nil {
+				// Keep each result's origin independently mutable.
+				originCopy := *origin
+				origin = &originCopy
 			}
 		}
 		if origin != nil {
 			results[i].Origin = origin
+		}
+	}
+}
+
+// Resolved rules use a separate parse. Group missing pointers by position so
+// each file is checked once for all findings at the same line and column.
+func addResolvedOwners(results []model.RuleFunctionResult, rolodex *index.Rolodex, owners map[*yaml.Node]*index.SpecIndex) {
+	positions := make(map[resultPathPosition]int)
+	for i := range results {
+		node := results[i].StartNode
+		if node == nil || results[i].Origin != nil {
+			continue
+		}
+		if _, seen := owners[node]; !seen {
+			owners[node] = nil
+			positions[resultPathPosition{node.Line, node.Column}]++
+		}
+	}
+	if len(positions) == 0 {
+		return
+	}
+	indexes := rolodex.GetIndexes()
+	root := rolodex.GetRootIndex()
+	for pos, remaining := range positions {
+		match := func(idx *index.SpecIndex) {
+			for _, candidate := range vacuumUtils.IndexedNodesAt(idx, pos.line, pos.column) {
+				if owner, wanted := owners[candidate]; wanted && owner == nil {
+					owners[candidate] = idx
+					remaining--
+				}
+			}
+		}
+		if root != nil {
+			match(root)
+		}
+		for _, idx := range indexes {
+			if remaining == 0 {
+				break
+			}
+			match(idx)
 		}
 	}
 }
@@ -123,7 +181,7 @@ func finalizeResultPaths(
 	rootLocation string,
 	rolodex *index.Rolodex,
 	expandedAliases map[string][]string,
-	cacheForMultipleResults bool,
+	cacheForMultipleResults, exhaustiveRepair bool,
 ) []model.RuleFunctionResult {
 	var cache *resultPathCache
 	pathIndexes := make(map[*index.SpecIndex]*vacuumUtils.NodePathIndex)
@@ -151,7 +209,7 @@ func finalizeResultPaths(
 		upgradeSelectorTerminalPaths(results)
 	}
 	if needsCollapse {
-		results = collapseAliasedResults(results, cache)
+		results = collapseAliasedResults(results, cache, exhaustiveRepair)
 	}
 	upgradeTerminalKeySelectorPaths(results, cache)
 	dropRedundantAdditionalPropertiesFieldAliasesFromResults(results, rolodex, pathIndexes)
@@ -431,14 +489,32 @@ func (c *resultPathCache) originMatchesRoot(origin *index.NodeOrigin) bool {
 	return sameResultPathLocation(c.rootLocation, origin.AbsoluteLocationValue)
 }
 
-func collapseAliasedResults(results []model.RuleFunctionResult, cache *resultPathCache) []model.RuleFunctionResult {
+func collapseAliasedResults(results []model.RuleFunctionResult, cache *resultPathCache, exhaustiveRepair bool) []model.RuleFunctionResult {
 	if len(results) <= 1 {
 		return results
 	}
 
 	groupedIndexes := make(map[string]int, len(results))
 	collapsed := make([]model.RuleFunctionResult, 0, len(results))
-
+	type fieldKey struct{ group, code string }
+	var extraFields map[fieldKey]int
+	var extra []model.RuleFunctionResult
+	// A source node can be the first missing property at one reference and a
+	// later sibling at another. Build the ordinary report from ordinary
+	// occurrences. Keep additional authored fields for repair selection only.
+	addExtra := func(group string, result model.RuleFunctionResult) {
+		key := fieldKey{group, result.DiagnosticCode}
+		if i, ok := extraFields[key]; ok {
+			mergeAliasedResult(&extra[i], &result, cache)
+			return
+		}
+		if extraFields == nil {
+			extraFields = make(map[fieldKey]int)
+		}
+		result.RepairOnly = true
+		extraFields[key] = len(extra)
+		extra = append(extra, result)
+	}
 	for i := range results {
 		result := results[i]
 		key, ok := aliasedResultKey(&result)
@@ -446,14 +522,26 @@ func collapseAliasedResults(results []model.RuleFunctionResult, cache *resultPat
 			collapsed = append(collapsed, result)
 			continue
 		}
-
-		if existingIndex, seen := groupedIndexes[key]; seen {
-			mergeAliasedResult(&collapsed[existingIndex], &result, cache)
+		if exhaustiveRepair && result.RepairOnly {
+			addExtra(key, result)
 			continue
 		}
-
+		if existingIndex, seen := groupedIndexes[key]; seen {
+			primary := &collapsed[existingIndex]
+			if exhaustiveRepair && primary.DiagnosticCode != result.DiagnosticCode {
+				addExtra(key, result)
+			}
+			mergeAliasedResult(primary, &result, cache)
+			continue
+		}
 		groupedIndexes[key] = len(collapsed)
 		collapsed = append(collapsed, result)
+	}
+	for i := range extra {
+		key, _ := aliasedResultKey(&extra[i])
+		if j, ok := groupedIndexes[key]; !ok || collapsed[j].DiagnosticCode != extra[i].DiagnosticCode {
+			collapsed = append(collapsed, extra[i])
+		}
 	}
 
 	return collapsed
@@ -2270,13 +2358,25 @@ func aliasedResultKey(result *model.RuleFunctionResult) (string, bool) {
 	return "", false
 }
 
+func preferredMergedResultPath(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	for _, path := range paths {
+		if path != "" && path != "$" && path != "unknown" {
+			return path
+		}
+	}
+	return paths[0]
+}
+
 func mergeAliasedResult(primary, duplicate *model.RuleFunctionResult, cache *resultPathCache) {
 	if primary == nil || duplicate == nil {
 		return
 	}
 
 	canonicalPath := primary.Path
-	if cache != nil && !resultUsesResolvedComponentAliases(primary) {
+	if cache != nil && !primary.KeyTarget && !resultUsesResolvedComponentAliases(primary) {
 		if path, found := cache.canonicalPathForResult(primary); found {
 			canonicalPath = path
 		} else if path, found := cache.canonicalPathForResult(duplicate); found {
@@ -2286,7 +2386,7 @@ func mergeAliasedResult(primary, duplicate *model.RuleFunctionResult, cache *res
 
 	paths := buildMergedResultPaths(canonicalPath, primary, duplicate)
 	if len(paths) > 0 {
-		primary.Path = paths[0]
+		primary.Path = preferredMergedResultPath(paths)
 	}
 
 	if len(paths) > 1 {

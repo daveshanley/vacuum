@@ -16,8 +16,11 @@ import (
 
 // formatRuleMessages runs once for each function result, before auto-fixes can
 // change its value. Replacement text is never interpreted as another template.
-func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*yaml.Node, results []model.RuleFunctionResult, paths *vacuumUtils.NodePathIndex) {
+func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*yaml.Node, results []model.RuleFunctionResult, paths *vacuumUtils.NodePathIndex, keyPath func(*yaml.Node) (string, bool)) {
 	rule, root, updates := ctx.rule, ctx.specNode, ctx.messageUpdates
+	if keyPath != nil {
+		action.Field = ""
+	}
 	needsLocation := ruleMessageNeedsLocation(rule.Message)
 	needsValue := strings.Contains(rule.Message, "{{value}}")
 	var selectedNodes map[*yaml.Node]struct{}
@@ -37,6 +40,9 @@ func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*ya
 			var valueNode *yaml.Node
 			valueRoot := root
 			knownPath, known := paths.Lookup(target)
+			if keyPath != nil && targetIsValue {
+				knownPath, known = keyPath(target)
+			}
 			if !needsValue || targetIsValue && known && knownPath == path {
 				valueRoot = nil
 			}
@@ -56,6 +62,9 @@ func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*ya
 					}
 				}
 			}
+		}
+		if ctx.contract == model.OpenLintV1Draft && needsLocation {
+			pointer = "#" + pointer
 		}
 		result.Message = strings.NewReplacer(
 			"{{property}}", property, "{{path}}", pointer, "{{value}}", value,
@@ -152,10 +161,6 @@ func updateDoctorMessages(doc *doctorModel.DrDocument, updates *sync.Map) {
 
 func ruleMessageNeedsLocation(message string) bool {
 	return strings.Contains(message, "{{property}}") || strings.Contains(message, "{{path}}") || strings.Contains(message, "{{value}}")
-}
-
-func messagePathIndex(root *yaml.Node, cache *sync.Map) *vacuumUtils.NodePathIndex {
-	return vacuumUtils.NodePathIndexForContext(model.RuleFunctionContext{SchemaPathCache: cache}, root)
 }
 
 type messageMappingIndexKey struct{ node *yaml.Node }

@@ -2,10 +2,12 @@ package model
 
 import (
 	"github.com/daveshanley/vacuum/model/reports"
+	"github.com/pb33f/jsonpath/pkg/jsonpath"
 	"github.com/pb33f/libopenapi/datamodel"
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -89,10 +91,41 @@ func NewRuleResultSetPointer(results []*RuleFunctionResult) *RuleResultSet {
 var paramRegex = regexp.MustCompile(`(\w+)\['([\w{}/:_-]+)'`)
 var indexRegex = regexp.MustCompile(`(\w+)\[(\d+)]`)
 
+// appendSpectralPathSegment appends one dot-separated JSONPath segment to path, splitting `name['key']` and `name[0]`
+// into two segments. Most segments have no bracket, so the regular expressions only run when they can match:
+// paramRegex needs "['" and indexRegex needs '[' followed by a digit.
+func appendSpectralPathSegment(path []string, segment string) []string {
+	bracket := strings.IndexByte(segment, '[')
+	if bracket < 0 {
+		return append(path, segment)
+	}
+	if strings.Contains(segment[bracket:], "['") {
+		if p := paramRegex.FindStringSubmatch(segment); len(p) == 3 {
+			return append(path, p[1], p[2])
+		}
+	}
+	if hasIndexBracket(segment[bracket:]) {
+		if i := indexRegex.FindStringSubmatch(segment); len(i) == 3 {
+			return append(path, i[1], i[2])
+		}
+	}
+	return append(path, segment)
+}
+
+// hasIndexBracket reports whether s contains '[' followed by an ASCII digit.
+func hasIndexBracket(s string) bool {
+	for k := 0; k+1 < len(s); k++ {
+		if s[k] == '[' && s[k+1] >= '0' && s[k+1] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 // GenerateSpectralReport will return a Spectral compatible report structure, easily serializable
 func (rr *RuleResultSet) GenerateSpectralReport(source string) []reports.SpectralReport {
 
-	report := make([]reports.SpectralReport, 0)
+	report := make([]reports.SpectralReport, 0, len(rr.Results))
 	for _, result := range rr.Results {
 
 		sev := 1
@@ -135,28 +168,42 @@ func (rr *RuleResultSet) GenerateSpectralReport(source string) []reports.Spectra
 			},
 		}
 		var path []string
-		// check for double dots in the path, and collapse them.
-		// https://github.com/daveshanley/vacuum/issues/583
-		if strings.Contains(result.Path, "..") {
-			result.Path = strings.ReplaceAll(result.Path, "..", ".")
+		if result.RangeIsZeroBased {
+			resultRange = result.Range
 		}
-		pathArr := strings.Split(result.Path, ".")
-		for _, pItem := range pathArr {
-			if pItem != "$" {
-
-				p := paramRegex.FindStringSubmatch(pItem)
-				i := indexRegex.FindStringSubmatch(pItem)
-				if len(p) == 3 {
-					path = append(path, p[1], p[2])
-					continue
+		if result.RangeIsZeroBased || result.KeyTarget {
+			path = make([]string, 0)
+			parsed, pathErr := jsonpath.NewPath(result.Path)
+			if pathErr == nil && parsed.IsSingular() {
+				segments, err := parsed.GetSegmentInfo()
+				if err == nil {
+					for _, segment := range segments {
+						switch segment.Kind {
+						case jsonpath.SegmentKindMemberName:
+							path = append(path, segment.Key)
+						case jsonpath.SegmentKindArrayIndex:
+							path = append(path, strconv.FormatInt(segment.Index, 10))
+						}
+					}
 				}
-				if len(i) == 3 {
-					path = append(path, i[1], i[2])
-					continue
-				}
-
-				path = append(path, pItem)
+			} else if result.Path != "" && result.Path != "$" {
+				path = append(path, result.Path)
 			}
+
+		} else {
+			// check for double dots in the path, and collapse them.
+			// https://github.com/daveshanley/vacuum/issues/583
+			if strings.Contains(result.Path, "..") {
+				result.Path = strings.ReplaceAll(result.Path, "..", ".")
+			}
+			pathArr := strings.Split(result.Path, ".")
+			for _, pItem := range pathArr {
+				if pItem != "$" {
+
+					path = appendSpectralPathSegment(path, pItem)
+				}
+			}
+
 		}
 
 		resultSource := source

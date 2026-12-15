@@ -53,46 +53,26 @@ func (pp PathParameters) RunRule(nodes []*yaml.Node, context model.RuleFunctionC
 		return results
 	}
 
-	// check for duplicate paths per HTTP method
-	// map[method]map[normalizedPath]originalPath
-	seenPathsByMethod := make(map[string]map[string]string)
-
-	// First pass: collect all paths and their operations
-	pathOperations := make(map[string]map[string]bool) // map[pathKey]map[method]exists
-	for pathKey, pathValue := range paths.PathItems.FromOldest() {
-		pathOperations[pathKey] = make(map[string]bool)
-		for opVerb := range pathValue.GetOperations().FromOldest() {
-			pathOperations[pathKey][opVerb] = true
-		}
-	}
+	seenPaths := make(map[string]string)
 
 	// validate parameters for each path: check duplicates, missing definitions, and required fields
 	for pathKey, pathValue := range paths.PathItems.FromOldest() {
 
 		currentPathNormalized := rxParamRegex.ReplaceAllStringFunc(pathKey, func(match string) string {
 			tv := ParseTemplateSegment(match)
-			return normalizeTemplateParam(tv)
+			// Keep template boundaries distinct from percent-encoded literal text.
+			return "{" + normalizeTemplateParam(tv) + "}"
 		})
 
-		// Check for duplicates per HTTP method
-		for opVerb := range pathOperations[pathKey] {
-			if seenPathsByMethod[opVerb] == nil {
-				seenPathsByMethod[opVerb] = make(map[string]string)
-			}
-
-			// Check if this normalized path has been seen for this specific method
-			if existingPath, exists := seenPathsByMethod[opVerb][currentPathNormalized]; exists {
-				res := model.BuildFunctionResultString(
-					fmt.Sprintf("%s: paths `%s` and `%s` must not be equivalent, paths must be unique for the same HTTP method",
-						strings.ToUpper(opVerb), existingPath, pathKey))
-				res.StartNode = pathValue.KeyNode
-				res.EndNode = vacuumUtils.BuildEndNode(pathValue.KeyNode)
-				res.Path = pathValue.GenerateJSONPath()
-				res.Rule = context.Rule
-				results = append(results, res)
-			} else {
-				seenPathsByMethod[opVerb][currentPathNormalized] = pathKey
-			}
+		if original, exists := seenPaths[currentPathNormalized]; exists {
+			res := model.BuildFunctionResultString(fmt.Sprintf("paths `%s` and `%s` have equivalent templates", original, pathKey))
+			res.StartNode = pathValue.KeyNode
+			res.EndNode = vacuumUtils.BuildEndNode(pathValue.KeyNode)
+			res.Path = pathValue.GenerateJSONPath()
+			res.Rule = context.Rule
+			results = append(results, res)
+		} else {
+			seenPaths[currentPathNormalized] = pathKey
 		}
 
 		pathElements := make(map[string]bool)
@@ -181,6 +161,8 @@ func (pp PathParameters) RunRule(nodes []*yaml.Node, context model.RuleFunctionC
 				if pathParam.Value.Required != nil && !*pathParam.Value.Required {
 					err := fmt.Sprintf("path parameter named `%s` at `%s` must have `required` set to `true`", pathParam.Value.Name, pathKey)
 					res := model.BuildFunctionResultString(err)
+					res.DiagnosticCode = "path-required"
+					res.RepairNode = pathParam.Value.GoLow().RootNode
 					res.StartNode = pathParam.KeyNode
 					res.EndNode = vacuumUtils.BuildEndNode(pathParam.KeyNode)
 					res.Path = pathParam.GenerateJSONPath()
@@ -241,6 +223,8 @@ func (pp PathParameters) RunRule(nodes []*yaml.Node, context model.RuleFunctionC
 					err := fmt.Sprintf("`%s` `%s` parameter named `%s` must have `required` set to `true`", pathKey,
 						strings.ToUpper(verb), param.Value.Name)
 					res := model.BuildFunctionResultString(err)
+					res.DiagnosticCode = "path-required"
+					res.RepairNode = param.Value.GoLow().RootNode
 					res.StartNode = param.KeyNode
 					res.EndNode = vacuumUtils.BuildEndNode(param.KeyNode)
 					res.Path = param.GenerateJSONPath()

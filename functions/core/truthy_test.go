@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/daveshanley/vacuum/model"
 	drModel "github.com/pb33f/doctor/model"
+	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi"
 	"github.com/pb33f/libopenapi/utils"
 	"github.com/pb33f/testify/assert"
@@ -198,4 +199,112 @@ func TestTruthy_RunRule_CheckSecurity(t *testing.T) {
 	res := tru.RunRule(nodes, ctx)
 
 	assert.Len(t, res, 1)
+}
+
+// Issue #1032: like Spectral, 'field' does not apply to a matched scalar, so the scalar itself is checked.
+func TestTruthy_RunRule_Field_ScalarTarget_Issue1032(t *testing.T) {
+	sampleYaml := `schema:
+  country: {type: string, example: DE}
+example:
+  country: DE
+empty:
+  country: ""`
+
+	path := "$..country"
+
+	nodes, _ := utils.FindNodes([]byte(sampleYaml), path)
+	assert.Len(t, nodes, 3)
+
+	rule := buildCoreTestRule(path, model.SeverityError, "truthy", "example", nil)
+	ctx := buildCoreTestContext(model.CastToRuleAction(rule.Then), nil)
+	ctx.Given = path
+	ctx.Rule = &rule
+
+	tru := Truthy{}
+	var res []model.RuleFunctionResult
+	for _, node := range nodes {
+		res = append(res, tru.RunRule([]*yaml.Node{node}, ctx)...)
+	}
+
+	assert.Len(t, res, 1, "only the empty scalar is falsy")
+	assert.Equal(t, "test rule: `value` must be set", res[0].Message)
+	assert.Equal(t, "$..country", res[0].Path, "no field is appended to a scalar path")
+}
+
+// Elements of a matched array still have the field looked up.
+func TestTruthy_RunRule_Field_ArrayOfScalars(t *testing.T) {
+	sampleYaml := `tags: [a, b]`
+
+	path := "$.tags"
+
+	nodes, _ := utils.FindNodes([]byte(sampleYaml), path)
+	assert.Len(t, nodes, 1)
+
+	rule := buildCoreTestRule(path, model.SeverityError, "truthy", "name", nil)
+	ctx := buildCoreTestContext(model.CastToRuleAction(rule.Then), nil)
+	ctx.Given = path
+	ctx.Rule = &rule
+
+	tru := Truthy{}
+	res := tru.RunRule(nodes, ctx)
+
+	assert.Len(t, res, 2)
+}
+
+func TestTruthyRepairOwnerUsesParsedFieldPath(t *testing.T) {
+	source := []byte("servers:\n  - {}\nproperties:\n  x.y: {}\n  other: {}\na.b: {}\nwrapped:\n  allOf:\n    - properties:\n        x.y: {}\n")
+	var root yaml.Node
+	assert.NoError(t, yaml.Unmarshal(source, &root))
+	node := root.Content[0]
+	for _, tc := range []struct {
+		field     string
+		ownerLine int
+	}{
+		{"servers[0].url", 2}, {"properties['x.y'].description", 4}, {"properties.other.description", 5},
+		{`a\.b.description`, 6}, {"wrapped.properties['x.y'].description", 10},
+	} {
+		field := tc.field
+		t.Run(field, func(t *testing.T) {
+			rule := buildCoreTestRule("$", model.SeverityError, "truthy", field, nil)
+			rule.Resolved = true
+			ctx := buildCoreTestContext(model.CastToRuleAction(rule.Then), nil)
+			ctx.Rule, ctx.Given = &rule, "$"
+			results := (&Truthy{}).RunRule([]*yaml.Node{node}, ctx)
+			if !assert.Len(t, results, 1) {
+				return
+			}
+			assert.NotNil(t, results[0].RepairNode)
+			assert.NotSame(t, node, results[0].RepairNode)
+			assert.Equal(t, tc.ownerLine, results[0].RepairNode.Line)
+			assert.Equal(t, yaml.MappingNode, results[0].RepairNode.Kind)
+			assert.Empty(t, results[0].RepairNode.Content)
+			assert.Equal(t, field+"-missing", results[0].DiagnosticCode)
+		})
+	}
+}
+
+func TestTruthyRepairOwnerLiteralBracketsAndBuiltinCode(t *testing.T) {
+	source := []byte("properties:\n  x[y]: {}\ninfo: {}\n")
+	var root yaml.Node
+	assert.NoError(t, yaml.Unmarshal(source, &root))
+	for _, tc := range []struct {
+		field, code string
+		line        int
+	}{
+		{"properties['x[y]'].description", "properties['x[y]'].description-missing", 2},
+		{"info.contact", "contact-missing", 3},
+		{"info.description", "description-missing", 3},
+	} {
+		rule := buildCoreTestRule("$", model.SeverityError, "truthy", tc.field, nil)
+		ctx := buildCoreTestContext(model.CastToRuleAction(rule.Then), nil)
+		ctx.Rule, ctx.Given = &rule, "$"
+		results := (&Truthy{}).RunRule([]*yaml.Node{root.Content[0]}, ctx)
+		if !assert.Len(t, results, 1) {
+			continue
+		}
+		if assert.NotNil(t, results[0].RepairNode) {
+			assert.Equal(t, tc.line, results[0].RepairNode.Line)
+		}
+		assert.Equal(t, tc.code, results[0].DiagnosticCode)
+	}
 }

@@ -76,7 +76,7 @@ func GetDashboardCommand() *cobra.Command {
 			turboFlag, _ := cmd.Flags().GetBool("turbo")
 			resolveAllRefsFlag, _ := cmd.Flags().GetBool("resolve-all-refs")
 			nestedRefsDocContextFlag, _ := cmd.Flags().GetBool("nested-refs-doc-context")
-			executionOptions := newMotorExecutionOptions(resolveAllRefsFlag, nestedRefsDocContextFlag)
+			executionOptions := newMotorExecutionOptions(resolveAllRefsFlag, nestedRefsDocContextFlag, ruleContract(cmd))
 
 			// Load and apply breaking rules config early, before any change comparison
 			breakingConfig, breakingConfigErr := utils.LoadBreakingRulesConfig(breakingConfigPath)
@@ -205,7 +205,7 @@ func GetDashboardCommand() *cobra.Command {
 					}
 
 					var rsErr error
-					selectedRS, rsErr = BuildRuleSetFromUserSuppliedLocation(rulesetFlag, defaultRuleSets, remoteFlag, httpClient)
+					selectedRS, rsErr = BuildRuleSetFromUserSuppliedLocationWithContract(rulesetFlag, defaultRuleSets, remoteFlag, httpClient, ruleContract(cmd))
 					if rsErr != nil {
 						if !silent {
 							message := fmt.Sprintf("Unable to load ruleset '%s': %s", rulesetFlag, rsErr.Error())
@@ -258,11 +258,13 @@ func GetDashboardCommand() *cobra.Command {
 					SpecFormat:                   specFormat,
 				}, executionOptions)
 
-				result.Results = utils.FilterIgnoredResultsWithOptions(
-					result.Results,
-					ignoredItems,
-					buildIgnoreFilterOptions(specBytes, result, lookupTimeoutFlag),
-				)
+				if !result.RepairIgnoresApplied {
+					result.Results = utils.FilterIgnoredResultsWithOptions(
+						result.Results,
+						ignoredItems,
+						buildIgnoreFilterOptions(specBytes, result, lookupTimeoutFlag),
+					)
+				}
 
 				// Store DrDocument and execution template for change filtering
 				if result.RuleSetExecution != nil {
@@ -458,7 +460,12 @@ func GetDashboardCommand() *cobra.Command {
 				ChangesReportPath:            changesFlag,
 			}
 
-			err = tui.ShowViolationTableView(resultSet.Results, displayFileName, specBytes, watchConfig, changeStats, filterStats)
+			repairDisabled := ""
+			if originalFlag != "" || changesFlag != "" {
+				repairDisabled = "Open the full dashboard without --original or --changes to review fixes."
+			}
+			repairs := dashboardRepairConfig(displayFileName, execution, executionOptions, ignoredItems, repairDisabled)
+			err = tui.ShowViolationTableView(resultSet.Results, displayFileName, specBytes, watchConfig, changeStats, filterStats, repairs)
 			if err != nil {
 				if !silent {
 					message := fmt.Sprintf("Failed to show dashboard: %v", err)

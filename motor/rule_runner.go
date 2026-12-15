@@ -281,26 +281,9 @@ func applicableRulesForFormat(ruleSet *rulesets.RuleSet, format string) []*model
 	}
 	applicable := make([]*model.Rule, 0, len(ruleSet.Rules))
 	for _, rule := range ruleSet.Rules {
-		if rule == nil {
-			continue
+		if rule != nil && ruleAppliesToFormat(ruleSet, rule, format) {
+			applicable = append(applicable, rule)
 		}
-		ruleFormats := applicableRuleFormats(ruleSet, rule)
-		if len(ruleFormats) == 0 && model.FormatMatches(model.AsyncAPI3, format) {
-			continue
-		}
-		if len(ruleFormats) > 0 && (format != "" || ruleSet.Executable != nil) {
-			matches := false
-			for _, ruleFormat := range ruleFormats {
-				if ruleSet.MatchesFormat(ruleFormat, format) {
-					matches = true
-					break
-				}
-			}
-			if !matches {
-				continue
-			}
-		}
-		applicable = append(applicable, rule)
 	}
 	sort.SliceStable(applicable, func(i, j int) bool {
 		return applicable[i].Id < applicable[j].Id
@@ -308,7 +291,27 @@ func applicableRulesForFormat(ruleSet *rulesets.RuleSet, format string) []*model
 	return applicable
 }
 
+// ruleAppliesToFormat reports whether rule runs on a document of format.
+func ruleAppliesToFormat(ruleSet *rulesets.RuleSet, rule *model.Rule, format string) bool {
+	ruleFormats := applicableRuleFormats(ruleSet, rule)
+	if len(ruleFormats) == 0 && ruleSet.Contract != model.OpenLintV1Draft && model.FormatMatches(model.AsyncAPI3, format) {
+		return false
+	}
+	if len(ruleFormats) == 0 || (format == "" && ruleSet.Executable == nil && ruleSet.Contract != model.OpenLintV1Draft) {
+		return true
+	}
+	for _, ruleFormat := range ruleFormats {
+		if ruleSet.MatchesFormat(ruleFormat, format) {
+			return true
+		}
+	}
+	return false
+}
+
 func applicableRuleFormats(ruleSet *rulesets.RuleSet, rule *model.Rule) []string {
+	if ruleSet != nil && ruleSet.Contract == model.OpenLintV1Draft {
+		return rule.Formats
+	}
 	if len(rule.Formats) > 0 {
 		return rule.Formats
 	}

@@ -45,6 +45,16 @@ func (d Defined) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 	}
 
 	for _, node := range nodes {
+		if context.Contract == model.OpenLintV1Draft && context.RuleAction.Field == "" {
+			if node == nil {
+				results = append(results, missingOpenLintValue(context))
+			}
+			continue
+		}
+		// Like Spectral, a matched scalar has no fields, so 'field' does not apply and the value is defined.
+		if node.Kind == yaml.ScalarNode {
+			continue
+		}
 		result := vacuumUtils.FindFieldPath(context.RuleAction.Field, node.Content, fieldLookupOptions(context, true))
 		fieldNode := result.KeyNode
 
@@ -52,9 +62,13 @@ func (d Defined) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 
 			locatedPath, allPaths, locatedObjects := locateNodePaths(&context, node)
 
+			defaultMessage := fmt.Sprintf("%s: `%s` must be defined", ruleMessage, context.RuleAction.Field)
+			// An empty object selected by @key has no field to name; the matched value itself is missing.
+			if context.KeyTargetPath != nil && context.RuleAction.Field == "" {
+				defaultMessage = fmt.Sprintf("%s: value must be defined", ruleMessage)
+			}
 			result := model.RuleFunctionResult{
-				Message: vacuumUtils.SuppliedOrDefault(message,
-					fmt.Sprintf("%s: `%s` must be defined", ruleMessage, context.RuleAction.Field)),
+				Message:   vacuumUtils.SuppliedOrDefault(message, defaultMessage),
 				StartNode: node,
 				EndNode:   vacuumUtils.BuildEndNode(node),
 				Path:      locatedPath,

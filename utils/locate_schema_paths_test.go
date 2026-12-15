@@ -13,8 +13,10 @@ import (
 	"github.com/daveshanley/vacuum/model"
 	drModel "github.com/pb33f/doctor/model"
 	"github.com/pb33f/doctor/model/high/v3"
+	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi"
 	"github.com/pb33f/libopenapi/datamodel"
+	"github.com/pb33f/libopenapi/index"
 	"github.com/pb33f/testify/assert"
 	"github.com/pb33f/testify/require"
 )
@@ -81,7 +83,7 @@ components:
 	assert.Equal(t, "$.components.schemas['Pet']", primaryPath)
 	assert.Equal(t, []string{"$.components.schemas['Pet']"}, allPaths)
 
-	_, cachedAfterIncompleteLookup := ctx.SchemaPathCache.Load(petSchema)
+	_, cachedAfterIncompleteLookup := ctx.SchemaPathCache.Load(schemaPathCacheKey{schema: petSchema})
 	assert.False(t, cachedAfterIncompleteLookup, "incomplete fallback results must not be cached")
 
 	keyNode := petSchema.Value.GoLow().Type.KeyNode
@@ -96,11 +98,82 @@ components:
 	assert.Contains(t, allPaths, "$.paths['/pets'].get.responses['200'].content['application/json'].schema")
 	assert.Contains(t, allPaths, "$.paths['/pets2'].get.responses['200'].content['application/json'].schema")
 
-	cached, ok := ctx.SchemaPathCache.Load(petSchema)
+	cached, ok := ctx.SchemaPathCache.Load(schemaPathCacheKey{schema: petSchema, key: keyNode, value: valueNode})
 	require.True(t, ok)
 	cachedResult, ok := cached.(*schemaPathResult)
 	require.True(t, ok)
 	assert.Greater(t, len(cachedResult.allPaths), 1)
+}
+
+func TestRepeatedFileReferences_OnlyRepeatedWholeFiles(t *testing.T) {
+	var root yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(`components:
+  responses:
+    One: {$ref: item.yaml}
+    Two: {$ref: list.yaml}
+    Three: {$ref: ./item.yaml}
+    Four: {$ref: 'item.yaml#/nested'}
+    Five: {$ref: 'item.yaml#/nested'}
+    Six: {$ref: item.yaml}
+`), &root))
+	cfg := index.CreateClosedAPIIndexConfig()
+	cfg.BasePath = t.TempDir()
+	cfg.SpecAbsolutePath = filepath.Join(cfg.BasePath, "api.yaml")
+	source := index.NewSpecIndexWithConfig(&root, cfg)
+	t.Cleanup(source.Release)
+	cache := &sync.Map{}
+	for _, store := range []*sync.Map{nil, cache, cache} {
+		refs := repeatedFileReferences(model.RuleFunctionContext{Index: source, SchemaPathCache: store})
+		require.Len(t, refs, 1)
+		var lines []int
+		for _, node := range refs[filepath.Join(cfg.BasePath, "item.yaml")] {
+			lines = append(lines, node.Line)
+		}
+		assert.ElementsMatch(t, []int{3, 5, 8}, lines)
+	}
+}
+
+// A key from another parse of the same file has the same position but must
+// not acquire aliases from a declaration it does not belong to.
+func TestLocateReferencedPropertyPaths_RequiresOwnedKey(t *testing.T) {
+	dir := t.TempDir()
+	makeIndex := func(file, spec string) *index.SpecIndex {
+		var doc yaml.Node
+		require.NoError(t, yaml.Unmarshal([]byte(spec), &doc))
+		cfg := index.CreateClosedAPIIndexConfig()
+		cfg.BasePath = dir
+		cfg.SpecAbsolutePath = filepath.Join(dir, file)
+		idx := index.NewSpecIndexWithConfig(&doc, cfg)
+		t.Cleanup(idx.Release)
+		return idx
+	}
+	root := makeIndex("root.yml", `components:
+  schemas:
+    One: {$ref: item.yml}
+    Two: {$ref: item.yml}
+    Three: {$ref: list.yml}
+`)
+	ctx := model.RuleFunctionContext{Index: root, SchemaPathCache: &sync.Map{}}
+	path, aliases := LocateReferencedPropertyPaths(ctx, nil, nil)
+	require.Empty(t, path)
+	require.Nil(t, aliases)
+
+	const spec = "properties: {id: {type: string}}"
+	source := makeIndex("item.yml", spec)
+	proxy := &v3.SchemaProxy{}
+	proxy.PathSegment = "$.components.schemas['One'].properties"
+	proxy.Key = "id"
+	proxy.KeyNode = source.GetRootNode().Content[0].Content[1].Content[0]
+	for _, file := range []string{"item.yml", "list.yml", "other.yml"} {
+		path, aliases = LocateReferencedPropertyPaths(ctx, makeIndex(file, spec), proxy)
+		require.Equal(t, "$.components.schemas['One'].properties['id']", path, file)
+		require.Nil(t, aliases, file)
+	}
+	_, aliases = LocateReferencedPropertyPaths(ctx, source, proxy)
+	require.Equal(t, []string{
+		"$.components.schemas['One'].properties['id']",
+		"$.components.schemas['Two'].properties['id']",
+	}, aliases)
 }
 
 func TestLocateSchemaPropertyPaths_ExternalRefChainAliases(t *testing.T) {
@@ -289,4 +362,67 @@ func findSchemaByIndexedPath(t *testing.T, schemas []*v3.Schema, specPath string
 	}
 	t.Fatalf("schema at %s not found in %s", indexedPath, specPath)
 	return nil
+}
+
+func TestLocateSchemaPropertyPaths_CacheSeparatesPropertyNodes(t *testing.T) {
+	const spec = `openapi: 3.0.3
+info:
+  title: Synthetic cache example
+  version: 1.0.0
+paths: {}
+components:
+  schemas:
+    Envelope:
+      type: object
+      properties:
+        owner:
+          anyOf:
+            - $ref: '#/components/schemas/Person'
+          description: An owner.
+          nullable: true
+    Person:
+      type: object
+      properties:
+        name:
+          type: string
+`
+	document, err := libopenapi.NewDocument([]byte(spec))
+	require.NoError(t, err)
+	built, err := document.BuildV3Model()
+	require.NoError(t, err)
+	doctor := drModel.NewDrDocument(built)
+	var owner, person *v3.Schema
+	for _, schema := range doctor.Schemas {
+		switch schema.GenerateJSONPath() {
+		case "$.components.schemas['Envelope'].properties['owner']":
+			owner = schema
+		case "$.components.schemas['Person']":
+			person = schema
+		}
+	}
+	require.NotNil(t, owner)
+	require.NotNil(t, person)
+	// The same schema is looked up by two node pairs that locate different models, so each pair needs its own entry.
+	propertyKey, propertyValue := person.GetKeyNode(), person.GetValueNode()
+	uncached := model.RuleFunctionContext{DrDocument: doctor, Index: built.Index}
+	_, schemaPaths := LocateSchemaPropertyPaths(uncached, owner, owner.GetKeyNode(), owner.GetValueNode())
+	_, propertyPaths := LocateSchemaPropertyPaths(uncached, owner, propertyKey, propertyValue)
+	require.NotEqual(t, schemaPaths, propertyPaths, "fixture must exercise distinct model lookups")
+	for _, schemaFirst := range []bool{true, false} {
+		cached := uncached
+		cached.SchemaPathCache = &sync.Map{}
+		for attempt := 0; attempt < 2; attempt++ {
+			if schemaFirst {
+				_, got := LocateSchemaPropertyPaths(cached, owner, owner.GetKeyNode(), owner.GetValueNode())
+				assert.Equal(t, schemaPaths, got)
+				_, got = LocateSchemaPropertyPaths(cached, owner, propertyKey, propertyValue)
+				assert.Equal(t, propertyPaths, got)
+			} else {
+				_, got := LocateSchemaPropertyPaths(cached, owner, propertyKey, propertyValue)
+				assert.Equal(t, propertyPaths, got)
+				_, got = LocateSchemaPropertyPaths(cached, owner, owner.GetKeyNode(), owner.GetValueNode())
+				assert.Equal(t, schemaPaths, got)
+			}
+		}
+	}
 }

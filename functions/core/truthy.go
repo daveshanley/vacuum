@@ -30,6 +30,7 @@ func (t Truthy) GetCategory() string {
 // RunRule will execute the Truthy rule, based on supplied context and a supplied []*yaml.Node slice.
 // If no field is specified, the function checks if the matched node itself is falsy (and reports if so).
 // If a field is specified, the function checks if that field within the matched node is falsy.
+// A matched scalar has no fields, so it is checked itself, like Spectral.
 func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) []model.RuleFunctionResult {
 
 	if len(nodes) <= 0 {
@@ -43,7 +44,7 @@ func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 	}
 
 	isArray := false
-	if len(nodes) == 1 && utils.IsNodeArray(nodes[0]) && len(nodes[0].Content) > 0 {
+	if len(nodes) == 1 && utils.IsNodeArray(nodes[0]) && len(nodes[0].Content) > 0 && context.Contract != model.OpenLintV1Draft {
 		nodes = nodes[0].Content
 		isArray = true
 	}
@@ -52,6 +53,10 @@ func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 	message := context.Rule.Message
 
 	for x, node := range nodes {
+		if context.Contract == model.OpenLintV1Draft && node == nil {
+			results = append(results, missingOpenLintValue(context))
+			continue
+		}
 
 		if node.Kind == yaml.DocumentNode {
 			node = node.Content[0]
@@ -62,8 +67,11 @@ func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 		var fieldName string
 		var fieldResult vacuumUtils.FieldPathResult
 
-		if context.RuleAction.Field == "" {
-			// no field specified - check the matched node itself
+		// Like Spectral, a matched scalar has no fields, so 'field' does not apply to it.
+		checkNode := context.RuleAction.Field == "" || (!isArray && node.Kind == yaml.ScalarNode)
+
+		if checkNode {
+			// no field to look up - check the matched node itself
 			targetNode = node
 			fieldName = "value"
 		} else {
@@ -74,7 +82,7 @@ func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 		}
 
 		// check if the target is falsy (which means truthy check fails)
-		if isFalsyNode(targetNode) {
+		if falsyForContext(targetNode, context) {
 			if isArray {
 				pathValue = model.GetStringTemplates().BuildArrayPath(pathValue, x)
 			}
@@ -88,7 +96,7 @@ func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 			var allPaths []string
 			locatedPath := pathValue
 			if context.DrDocument != nil || context.Arazzo != nil || context.AsyncAPI != nil {
-				if context.RuleAction.Field == "" {
+				if checkNode {
 					locatedPath, allPaths, locatedObjects = locateNodePaths(&context, node)
 				} else if fieldNode == nil {
 					basePath, basePaths, baseObjects := locateNodePaths(&context, node)
@@ -106,6 +114,22 @@ func (t *Truthy) RunRule(nodes []*yaml.Node, context model.RuleFunctionContext) 
 				EndNode:   vacuumUtils.BuildEndNode(node),
 				Path:      locatedPath,
 				Rule:      context.Rule,
+			}
+			// Retain the authored owner for nested missing fields. Display ranges
+			// remain unchanged; repair planners must not infer a target from text.
+			if !checkNode {
+				result.RepairNode = truthyFieldOwner(node, context.RuleAction.Field, fieldLookupOptions(context, false))
+				// Keep the full field expression: two missing nested fields can
+				// share an owner while still being different diagnostics.
+				result.DiagnosticCode = context.RuleAction.Field + "-missing"
+				// Built-in metadata policy codes predate full field identities.
+				switch context.RuleAction.Field {
+				case "info.contact", "info.license", "info.description", "info.summary", "info.license.url":
+					segments, _ := vacuumUtils.ParseFieldPath(context.RuleAction.Field)
+					result.DiagnosticCode = segments[len(segments)-1].Key + "-missing"
+				}
+			} else {
+				result.RepairNode = node
 			}
 			if len(allPaths) > 1 {
 				result.Paths = allPaths
@@ -142,4 +166,52 @@ func isFalsyNode(node *yaml.Node) bool {
 		return true
 	}
 	return false
+}
+
+// truthyFieldOwner follows the same parsed field path and combinator rules as
+// the validation lookup. An absent intermediate owner is not a repair target.
+func truthyFieldOwner(root *yaml.Node, field string, opts vacuumUtils.FieldPathOptions) *yaml.Node {
+	segments, err := vacuumUtils.ParseFieldPath(field)
+	if err != nil || len(segments) == 0 {
+		return nil
+	}
+	if len(segments) == 1 {
+		return root
+	}
+	return vacuumUtils.FindFieldPathSegments(segments[:len(segments)-1], root.Content, opts).ValueNode
+}
+
+// falsyForContext treats a selected @key name as a string, so "0" and "false"
+// are truthy and only the empty name is falsy, as in Spectral.
+func falsyForContext(node *yaml.Node, context model.RuleFunctionContext) bool {
+	if context.KeyTargetPath != nil && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
+		return node.Value == ""
+	}
+	return falsyForContract(node, context.Contract)
+}
+
+func falsyForContract(node *yaml.Node, contract model.Contract) bool {
+	if contract != model.OpenLintV1Draft {
+		return isFalsyNode(node)
+	}
+	if node == nil || node.Tag == "!!null" {
+		return true
+	}
+	if node.Kind != yaml.ScalarNode {
+		return false
+	}
+	switch node.Tag {
+	case "!!str":
+		return node.Value == ""
+	case "!!bool":
+		return node.Value == "false"
+	case "!!int", "!!float":
+		var n float64
+		return node.Decode(&n) == nil && n == 0
+	}
+	return false
+}
+
+func missingOpenLintValue(context model.RuleFunctionContext) model.RuleFunctionResult {
+	return model.RuleFunctionResult{Rule: context.Rule, Path: givenPathValue(context.Given), Message: vacuumUtils.SuppliedOrDefault(context.Rule.Message, "value must be defined")}
 }

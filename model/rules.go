@@ -67,10 +67,26 @@ type ArazzoContext interface {
 
 // RuleFunctionContext defines a RuleAction, Rule and Options for a RuleFunction being run.
 type RuleFunctionContext struct {
+	// MissingValue indicates an empty field selection. The supplied node locates
+	// its parent; custom functions must receive an undefined input value.
+	MissingValue bool `json:"-" yaml:"-"`
+
+	// KeyTargetPath locates a selected native @key input, including generated array indices.
+	KeyTargetPath func(*yaml.Node) (string, bool) `json:"-" yaml:"-"`
+
+	// Contract selects the semantics of this invocation.
+	Contract Contract `json:"-" yaml:"-"`
 	// ExecutionContext carries the rule deadline, including time spent queued.
 	ExecutionContext context.Context `json:"-" yaml:"-"`
 	// ExecutionRoot is the tree used for selector evaluation in this invocation.
 	ExecutionRoot *yaml.Node `json:"-" yaml:"-"`
+	// AuthoredRoot is the original OpenLint document, before reference resolution.
+	AuthoredRoot *yaml.Node `json:"-" yaml:"-"`
+
+	// ExhaustiveRepairFindings reports all independently repairable findings during
+	// repair discovery and verification, including those normally grouped by a rule.
+	// This prevents repairing one finding from exposing an unreported sibling.
+	ExhaustiveRepairFindings bool `json:"-" yaml:"-"`
 
 	// ReportError optionally reports an execution failure separately from findings.
 	// Call it synchronously within RunRule, never after RunRule returns.
@@ -102,8 +118,8 @@ type RuleFunctionContext struct {
 	RuleTimeout time.Duration `json:"-" yaml:"-"`
 
 	// SchemaPathCache is a shared cache for LocateSchemaPropertyPaths results,
-	// keyed by schema pointer. Avoids redundant LocateModelsByKeyAndValue calls
-	// when multiple OWASP rules check the same schema. May be nil.
+	// keyed internally by schema and lookup nodes. Avoids redundant model lookups
+	// when multiple rules check the same schema property. May be nil.
 	SchemaPathCache *sync.Map `json:"-" yaml:"-"`
 
 	// SchemaValidator reuses compiled schemas during one rule action. The owner
@@ -125,6 +141,17 @@ type ResultSourceContext struct {
 
 // RuleFunctionResult describes a failure with linting after being run through a rule
 type RuleFunctionResult struct {
+	// KeyTarget marks a diagnostic located at a selected property name or array index.
+	KeyTarget bool `json:"-" yaml:"-"`
+	// DiagnosticCode identifies a specific condition without parsing Message.
+	DiagnosticCode string `json:"diagnosticCode,omitempty" yaml:"diagnosticCode,omitempty"`
+	// RepairNode identifies the authored object for a repair when StartNode is a display owner.
+	RepairNode *yaml.Node `json:"-" yaml:"-"`
+	// RepairOnly marks a sibling diagnostic used only to discover and verify fixes.
+	RepairOnly bool `json:"-" yaml:"-"`
+	// RangeIsZeroBased marks a source range already converted to report coordinates.
+	RangeIsZeroBased bool `json:"-" yaml:"-"`
+
 	Message           string               `json:"message" yaml:"message"`                                   // What failed and why?
 	Range             reports.Range        `json:"range" yaml:"range"`                                       // Where did it happen?
 	Path              string               `json:"path" yaml:"path"`                                         // the JSONPath to where it can be found, the first is extracted if there are multiple.

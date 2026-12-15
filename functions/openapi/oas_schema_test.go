@@ -534,8 +534,8 @@ func TestExtractLeafValidationErrors_LeafError(t *testing.T) {
 	}
 	results := extractLeafValidationErrors(err)
 	assert.Len(t, results, 1)
-	assert.Contains(t, results[0], "/foo/bar")
-	assert.Contains(t, results[0], "missing properties")
+	assert.Contains(t, results[0].message, "/foo/bar")
+	assert.Contains(t, results[0].message, "missing properties")
 }
 
 func TestExtractLeafValidationErrors_NestedErrors(t *testing.T) {
@@ -674,4 +674,28 @@ func TestErrorKindToString_Format(t *testing.T) {
 	result := errorKindToString(&kind.Format{Want: "email"})
 	assert.Contains(t, result, "invalid format")
 	assert.Contains(t, result, "email")
+}
+
+func TestExtractLeafValidationErrors_StableAcrossCauseOrder(t *testing.T) {
+	for _, errorKind := range []jsonschema.ErrorKind{&kind.MinLength{Want: 1}, &kind.Enum{}} {
+		first := &jsonschema.ValidationError{InstanceLocation: []string{"alpha"}, ErrorKind: errorKind}
+		second := &jsonschema.ValidationError{InstanceLocation: []string{"beta"}, ErrorKind: errorKind}
+		forward := extractLeafValidationErrors(&jsonschema.ValidationError{Causes: []*jsonschema.ValidationError{first, second}})
+		reverse := extractLeafValidationErrors(&jsonschema.ValidationError{Causes: []*jsonschema.ValidationError{second, first}})
+		assert.Len(t, forward, 2)
+		assert.Equal(t, forward, reverse, "cause traversal order must not change diagnostic messages")
+		assert.Contains(t, forward[0].message, "/alpha")
+		assert.Contains(t, forward[1].message, "/beta")
+	}
+}
+
+func TestExtractLeafValidationErrorsStableAcrossCauseOrder(t *testing.T) {
+	first := &jsonschema.ValidationError{InstanceLocation: []string{"paths", "/first", "pattern"}, ErrorKind: &kind.Format{Want: "regex"}}
+	second := &jsonschema.ValidationError{InstanceLocation: []string{"paths", "/second", "pattern"}, ErrorKind: &kind.Format{Want: "regex"}}
+	forward := extractLeafValidationErrors(&jsonschema.ValidationError{Causes: []*jsonschema.ValidationError{first, second}})
+	reverse := extractLeafValidationErrors(&jsonschema.ValidationError{Causes: []*jsonschema.ValidationError{second, first}})
+	assert.Len(t, forward, 2)
+	assert.Equal(t, forward, reverse)
+	assert.Contains(t, forward[0].message, "/~1first/")
+	assert.Contains(t, forward[1].message, "/~1second/")
 }

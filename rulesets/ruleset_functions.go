@@ -532,7 +532,9 @@ func GetOperationIdValidInUrlRule() *model.Rule {
 		RuleCategory: model.RuleCategories[model.CategoryOperations],
 		Recommended:  true,
 		Type:         Validation,
-		Severity:     model.SeverityError,
+		// The specification only recommends programming naming conventions, so
+		// an operationId with spaces is still a valid document.
+		Severity: model.SeverityWarn,
 		Then: model.RuleAction{
 			Field:           "operationId",
 			Function:        "pattern",
@@ -864,6 +866,57 @@ func GetOAS3SchemaRule() *model.Rule {
 	}
 }
 
+// GetOAS3DocumentRelationshipsRule checks relationships between OpenAPI objects.
+func GetOAS3DocumentRelationshipsRule() *model.Rule {
+	return &model.Rule{
+		Name:         "Check OpenAPI document relationships",
+		Id:           Oas3DocumentRelationships,
+		Formats:      model.OAS3AllFormat,
+		Given:        "$",
+		Resolved:     true,
+		Recommended:  true,
+		Description:  "Link operation IDs and local operation references must resolve, tag names and parents must be valid, and server defaults must match their enums in OpenAPI 3.1 and later.",
+		RuleCategory: model.RuleCategories[model.CategoryValidation],
+		Type:         Validation,
+		Severity:     model.SeverityError,
+		Then:         model.RuleAction{Function: "oasDocumentRelationships"},
+	}
+}
+
+// GetOAS3OperationRefReferenceRule warns when a Link operationRef resolves only through a $ref.
+func GetOAS3OperationRefReferenceRule() *model.Rule {
+	return &model.Rule{
+		Name:         "Check link operationRef pointers are direct",
+		Id:           Oas3OperationRefReference,
+		Formats:      model.OAS3AllFormat,
+		Given:        "$",
+		Resolved:     true,
+		Recommended:  true,
+		Description:  "A link operationRef should point at its operation directly, because JSON Pointer does not follow $ref.",
+		RuleCategory: model.RuleCategories[model.CategoryValidation],
+		Type:         Validation,
+		Severity:     model.SeverityWarn,
+		Then:         model.RuleAction{Function: "oasOperationRefReferences"},
+	}
+}
+
+// GetOAS30ServerVariableDefaultRule warns when an OpenAPI 3.0 server default falls outside its enum.
+func GetOAS30ServerVariableDefaultRule() *model.Rule {
+	return &model.Rule{
+		Name:         "Check OpenAPI 3.0 server variable defaults",
+		Id:           Oas30ServerVariableDefault,
+		Formats:      []string{model.OAS30},
+		Given:        "$",
+		Resolved:     true,
+		Recommended:  true,
+		Description:  "A server variable default should be a member of its enum in OpenAPI 3.0.",
+		RuleCategory: model.RuleCategories[model.CategoryValidation],
+		Type:         Validation,
+		Severity:     model.SeverityWarn,
+		Then:         model.RuleAction{Function: "oasServerVariableDefaults"},
+	}
+}
+
 // GetOperationIdUniqueRule will check to make sure that operationIds are all unique and non-repeating
 func GetOperationIdUniqueRule() *model.Rule {
 	return &model.Rule{
@@ -1075,7 +1128,7 @@ func GetOAS3SecurityDefinedRule() *model.Rule {
 		Name:         "Check operation security",
 		Id:           Oas3OperationSecurityDefined,
 		Formats:      model.OAS3AllFormat,
-		Description:  "`security` values must match a scheme defined in components.securitySchemes",
+		Description:  "`security` requirements must identify a declared security scheme",
 		Given:        "$",
 		Resolved:     true,
 		Recommended:  true,

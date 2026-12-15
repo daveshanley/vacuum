@@ -7,7 +7,7 @@ package openapi
 import (
 	"crypto/sha256"
 	"fmt"
-	"hash/fnv"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,8 +117,17 @@ func ClassifyError(ctx ErrorContext) ErrorClassification {
 	}
 }
 
+func isExplicitProperty(schemaURL string) bool {
+	last := strings.LastIndexByte(schemaURL, '/')
+	return last >= 0 && strings.HasSuffix(schemaURL[:last], "/properties")
+}
+
 // classifyFalseSchema determines if a FalseSchema error is signal or noise
 func classifyFalseSchema(ctx ErrorContext) ErrorClassification {
+	// A property explicitly forbidden by a boolean schema is a real constraint.
+	if isExplicitProperty(ctx.SchemaURL) {
+		return ErrorClassHighPriority
+	}
 	// FalseSchema from constraint keywords = real error (property doesn't match allowed patterns)
 	switch ctx.SchemaKeyword {
 	case "unevaluatedProperties", "additionalProperties":
@@ -208,7 +217,7 @@ func (f OpenAPIErrorFormatter) Format(ctx ErrorContext) string {
 
 // formatFalseSchema generates specific messages for FalseSchema errors based on context
 func (f OpenAPIErrorFormatter) formatFalseSchema(ctx ErrorContext) string {
-	if len(ctx.InstanceLocation) >= 2 && ctx.InstanceLocation[0] == "paths" {
+	if len(ctx.InstanceLocation) == 2 && ctx.InstanceLocation[0] == "paths" {
 		pathKey := ctx.InstanceLocation[1]
 		if !strings.HasPrefix(pathKey, "/") && !strings.HasPrefix(pathKey, "x-") {
 			return fmt.Sprintf("path `%s` is invalid: paths must begin with `/` or `x-`", pathKey)
@@ -216,7 +225,7 @@ func (f OpenAPIErrorFormatter) formatFalseSchema(ctx ErrorContext) string {
 		return fmt.Sprintf("path `%s` is not allowed", pathKey)
 	}
 
-	if ctx.SchemaKeyword == "unevaluatedProperties" && len(ctx.InstanceLocation) > 0 {
+	if len(ctx.InstanceLocation) > 0 && (ctx.SchemaKeyword == "unevaluatedProperties" || isExplicitProperty(ctx.SchemaURL)) {
 		property := ctx.InstanceLocation[len(ctx.InstanceLocation)-1]
 		return fmt.Sprintf("property `%s` is not allowed", property)
 	}
@@ -227,6 +236,17 @@ func (f OpenAPIErrorFormatter) formatFalseSchema(ctx ErrorContext) string {
 // oasSchemaCache caches compiled OAS JSON Schemas keyed by version number.
 // There are at most 4 entries (2.0, 3.0, 3.1, 3.2) so a sync.Map is ideal.
 var oasSchemaCache sync.Map
+
+// PrepareDocumentSchemaValidation compiles the OpenAPI meta-schema and builds the document's JSON view ahead of the
+// document schema rule, so that work can overlap the model build. The rule reads both from their caches; calling
+// this has no other effect.
+func PrepareDocumentSchemaValidation(info *datamodel.SpecInfo) {
+	if info == nil || info.SpecType == "" {
+		return
+	}
+	_, _ = getOrCompileOASSchema(info.APISchema, info.VersionNumeric)
+	_, _, _ = specJSONForRead(info)
+}
 
 func getOrCompileOASSchema(apiSchema string, version float32) (*jsonschema.Schema, error) {
 	if cached, ok := oasSchemaCache.Load(version); ok {
@@ -321,7 +341,7 @@ func (os OASSchema) RunRule(nodes []*yaml.Node, context model.RuleFunctionContex
 		results = append(results, nameResults...)
 	}
 	if version >= 3.1 {
-		nullableResults := checkForNullableKeyword(context)
+		nullableResults := checkSchemaVocabulary(context)
 		results = append(results, nullableResults...)
 	}
 
@@ -329,109 +349,49 @@ func (os OASSchema) RunRule(nodes []*yaml.Node, context model.RuleFunctionContex
 		return results // Return any nullable violations even if document is otherwise valid
 	}
 
-	// validation errors can appear multiple times across different schema branches; deduplicate by hash
-	seenDocumentResults := make(map[string]struct{})
-	seenSchemaFailures := make(map[string]*errors.SchemaValidationFailure)
-	for i := range validationErrors {
-		if len(validationErrors[i].SchemaValidationErrors) == 0 {
-			res := buildDocumentValidationResult(validationErrors[i], context.Rule, validationInfo.RootNode)
-			hash := hashDocumentValidationResult(&res)
-			if _, ok := seenDocumentResults[hash]; ok {
-				continue
-			}
-			results = append(results, res)
-			seenDocumentResults[hash] = struct{}{}
-			addResultToModelByLine(&res, context.DrDocument, validationErrors[i].SpecLine+1)
+	// Each flattened failure retains the same original tree. Read that tree once
+	// and report its individual document errors, rather than its schema branches.
+	seenTrees := make(map[*jsonschema.ValidationError]struct{})
+	seenResults := make(map[string]struct{})
+	appendResult := func(res model.RuleFunctionResult) {
+		hash := hashDocumentValidationResult(&res)
+		if _, ok := seenResults[hash]; ok {
+			return
+		}
+		seenResults[hash] = struct{}{}
+		results = append(results, res)
+		addResultToModelByLine(&res, context.DrDocument, res.StartNode.Line)
+	}
+	for _, validationError := range validationErrors {
+		if len(validationError.SchemaValidationErrors) == 0 {
+			appendResult(buildDocumentValidationResult(validationError, context.Rule, validationInfo.RootNode))
 			continue
 		}
-		for y := range validationErrors[i].SchemaValidationErrors {
-			if _, ok := seenSchemaFailures[hashResult(validationErrors[i].SchemaValidationErrors[y])]; ok {
+		for _, failure := range validationError.SchemaValidationErrors {
+			// Property-name children refer to the key string, not the document.
+			// Keep the validator's normalized key location and enhanced reason.
+			if strings.HasSuffix(failure.KeywordLocation, "/propertyNames") && len(failure.InstancePath) > 0 {
+				appendResult(propertyNameResult(validationInfo.RootNode, failure.InstancePath, failure.Reason, context.Rule))
 				continue
 			}
-			if validationErrors[i].SchemaValidationErrors[y].Reason == "if-else failed" {
+			root := failure.OriginalJsonSchemaError
+			if root == nil {
+				appendResult(buildSchemaValidationResult(failure, context.Rule, validationInfo.RootNode))
 				continue
 			}
-			if validationErrors[i].SchemaValidationErrors[y].Reason == "if-then failed" {
+			if _, ok := seenTrees[root]; ok {
 				continue
 			}
-			schemaFailure := validationErrors[i].SchemaValidationErrors[y]
-			// The validator already retains the offending key and its instance path.
-			// Child errors are relative to the key string, not the API document.
-			if strings.HasSuffix(schemaFailure.KeywordLocation, "/propertyNames") && len(schemaFailure.InstancePath) > 0 {
-				res := propertyNameResult(validationInfo.RootNode, schemaFailure.InstancePath, schemaFailure.Reason, context.Rule)
-				results = append(results, res)
-				seenSchemaFailures[hashResult(schemaFailure)] = schemaFailure
-				addResultToModelByLine(&res, context.DrDocument, res.StartNode.Line)
-				continue
-			}
-			_, location := utils.ConvertComponentIdIntoFriendlyPathSearch(validationErrors[i].SchemaValidationErrors[y].KeywordLocation)
-			n := &yaml.Node{
-				Line:   validationErrors[i].SchemaValidationErrors[y].Line,
-				Column: validationErrors[i].SchemaValidationErrors[y].Column,
-			}
-			var allPaths []string
-			var modelByLine []v3.Foundational
-			var modelErr error
-			if context.DrDocument != nil {
-				modelByLine, modelErr = context.DrDocument.LocateModelByLine(validationErrors[i].SchemaValidationErrors[y].Line + 1)
-				if modelErr == nil {
-					if modelByLine != nil && len(modelByLine) >= 1 {
-						allPaths = append(allPaths, location)
-						location = modelByLine[0].GenerateJSONPath()
-						for j := 0; j < len(modelByLine); j++ {
-							allPaths = append(allPaths, modelByLine[j].GenerateJSONPath())
-						}
-					}
+			seenTrees[root] = struct{}{}
+			for _, leaf := range extractLeafValidationErrors(root) {
+				leafFailure := &errors.SchemaValidationFailure{
+					InstancePath:            leaf.err.InstanceLocation,
+					Reason:                  leaf.message,
+					OriginalJsonSchemaError: leaf.err,
+					KeywordLocation:         leaf.err.SchemaURL,
 				}
+				appendResult(buildSchemaValidationResult(leafFailure, context.Rule, validationInfo.RootNode))
 			}
-
-			schemaErr := validationErrors[i].SchemaValidationErrors[y]
-			var reason string
-
-			// Always prefer leaf error extraction from OriginalError when available (issue #766)
-			if schemaErr.OriginalJsonSchemaError != nil {
-				leafErrors := extractLeafValidationErrors(schemaErr.OriginalJsonSchemaError)
-				if len(leafErrors) > 0 {
-					// Limit to last 3 leaf errors for readability
-					if len(leafErrors) > 3 {
-						leafErrors = leafErrors[len(leafErrors)-3:]
-					}
-					reason = strings.Join(leafErrors, "; ")
-				}
-			}
-
-			if isNotValidationError(schemaErr) {
-				notReason := formatSchemaValidationReason(schemaErr, "violates `not`")
-				if notReason != schemaErr.Reason {
-					reason = notReason
-				}
-			}
-
-			if reason == "" {
-				reason = schemaErr.Reason
-			}
-
-			// guard against empty reason from upstream validator
-			if reason == "" {
-				reason = "schema validation failed"
-			}
-			res := model.RuleFunctionResult{
-				Message:   fmt.Sprintf("schema invalid: %v", reason),
-				StartNode: n,
-				EndNode:   vacuumUtils.BuildEndNode(n),
-				Path:      location,
-				Rule:      context.Rule,
-			}
-			if len(allPaths) > 1 {
-				res.Paths = allPaths
-			}
-			results = append(results, res)
-			if len(modelByLine) > 0 {
-				if arr, ok := modelByLine[0].(v3.AcceptsRuleResults); ok {
-					arr.AddRuleFunctionResult(v3.ConvertRuleResult(&res))
-				}
-			}
-			seenSchemaFailures[hashResult(validationErrors[i].SchemaValidationErrors[y])] = validationErrors[i].SchemaValidationErrors[y]
 		}
 	}
 	return results
@@ -502,6 +462,7 @@ func jsonPointerToJSONPath(pointer string, rootNode *yaml.Node) string {
 	path := "$"
 	node := documentContentNode(rootNode)
 	for _, segment := range strings.Split(pointer[1:], "/") {
+		node = utils.NodeAlias(node)
 		segment = strings.ReplaceAll(strings.ReplaceAll(segment, "~1", "/"), "~0", "~")
 		if node != nil && node.Kind == yaml.SequenceNode {
 			if index, err := strconv.Atoi(segment); err == nil && index >= 0 {
@@ -537,6 +498,7 @@ func documentContentNode(node *yaml.Node) *yaml.Node {
 }
 
 func mappingValueNode(node *yaml.Node, key string) *yaml.Node {
+	node = utils.ResolveMergeNodes(node)
 	if node == nil || node.Kind != yaml.MappingNode {
 		return nil
 	}
@@ -579,11 +541,6 @@ func specJSONForRead(info *datamodel.SpecInfo) (*map[string]interface{}, *[]byte
 	return info.SpecJSON, info.SpecJSONBytes, nil
 }
 
-func hashResult(sve *errors.SchemaValidationFailure) string {
-	return fmt.Sprintf("%x",
-		sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d:%s", sve.KeywordLocation, sve.Line, sve.Column, sve.Reason))))
-}
-
 func hashDocumentValidationResult(res *model.RuleFunctionResult) string {
 	if res == nil {
 		return ""
@@ -597,17 +554,33 @@ func hashDocumentValidationResult(res *model.RuleFunctionResult) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d:%s", res.Path, line, column, res.Message))))
 }
 
-// checkForNullableKeyword searches for nullable keyword usage in OpenAPI 3.1+ documents
-func checkForNullableKeyword(context model.RuleFunctionContext) []model.RuleFunctionResult {
+// checkSchemaVocabulary checks version-specific fields on typed OpenAPI schemas.
+func checkSchemaVocabulary(context model.RuleFunctionContext) []model.RuleFunctionResult {
 	var results []model.RuleFunctionResult
 
 	if context.DrDocument == nil {
 		return results
 	}
 
-	// Check all schemas for nullable keyword
+	// Validate OAS vocabulary fields on typed Schema Objects.
 	if context.DrDocument.Schemas != nil {
 		for _, schema := range context.DrDocument.Schemas {
+			if schema.Value != nil && schema.Value.XML != nil && context.SpecInfo != nil && context.SpecInfo.VersionNumeric >= 3.2 {
+				xml := schema.Value.XML.GoLow()
+				if xml != nil && xml.NodeType.ValueNode != nil {
+					for _, field := range []struct {
+						name string
+						node *yaml.Node
+					}{
+						{"attribute", xml.Attribute.KeyNode}, {"wrapped", xml.Wrapped.KeyNode},
+					} {
+						if field.node != nil {
+							path := schema.GenerateJSONPath() + ".xml." + field.name
+							results = append(results, schemaFieldResult(path, field.node, "xml."+field.name+" cannot be used with xml.nodeType", context.Rule))
+						}
+					}
+				}
+			}
 			if schema.Value != nil && schema.Value.Nullable != nil && *schema.Value.Nullable {
 				// Found nullable keyword in OpenAPI 3.1+ schema
 				result := model.RuleFunctionResult{
@@ -628,81 +601,150 @@ func checkForNullableKeyword(context model.RuleFunctionContext) []model.RuleFunc
 // defaultFormatter is a package-level singleton to avoid repeated allocations
 var defaultFormatter = OpenAPIErrorFormatter{}
 
-// hashInstanceLocation creates a fast hash of an instance location for deduplication
-func hashInstanceLocation(s []string) uint64 {
-	h := fnv.New64a()
-	for _, str := range s {
-		h.Write([]byte(str))
-		h.Write([]byte{0})
-	}
-	return h.Sum64()
+type schemaLeafError struct {
+	err         *jsonschema.ValidationError
+	alternative *jsonschema.ValidationError
+	message     string
 }
 
-// addUniqueError appends a formatted error message if not already seen
-func addUniqueError(errors *[]string, seen map[string]bool, ctx ErrorContext) {
-	msg := defaultFormatter.Format(ctx)
-	fullMsg := "`" + ctx.InstancePath() + "` " + msg
-	if !seen[fullMsg] {
-		seen[fullMsg] = true
-		*errors = append(*errors, fullMsg)
+// extractLeafValidationErrors retains individual document locations while filtering
+// alternative-schema noise. A concrete failure only suppresses lower-priority
+// alternatives at that location, or below it within the same oneOf/anyOf.
+// Unrelated invalid fields must still appear.
+func extractLeafValidationErrors(err *jsonschema.ValidationError) []schemaLeafError {
+	var leaves []schemaLeafError
+	type errorLocation struct {
+		alternative *jsonschema.ValidationError
+		pointer     string
 	}
-}
-
-// extractLeafValidationErrors extracts meaningful validation errors from a jsonschema error tree.
-// It recursively walks to leaf nodes, classifies them by priority, and filters noise.
-// Returns high-priority errors if any exist, otherwise low-priority errors.
-// When high-priority errors exist, ALL low-priority errors are suppressed to reduce noise.
-// Addresses issues #524 (path validation), #766 (oneOf/anyOf noise).
-func extractLeafValidationErrors(err *jsonschema.ValidationError) []string {
-	highPriority := make([]string, 0, 10)
-	lowPriority := make([]string, 0, 5)
-	seen := make(map[string]bool, 100)
-	seenPaths := make(map[uint64]bool, 50)
-	// prevent stack overflow from deeply nested schemas
-	const maxDepth = 50
-
-	var extract func(e *jsonschema.ValidationError, depth int)
-	extract = func(e *jsonschema.ValidationError, depth int) {
-		if e == nil || depth > maxDepth {
-			return
+	highPriority := make(map[errorLocation]bool)
+	type pendingError struct {
+		err         *jsonschema.ValidationError
+		alternative *jsonschema.ValidationError
+	}
+	// An explicit stack handles deeply nested schema branches without recursion.
+	pending := []pendingError{{err: err}}
+	for len(pending) > 0 {
+		item := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		e := item.err
+		if e == nil {
+			continue
 		}
-
-		if len(e.Causes) == 0 {
-			ctx := NewErrorContext(e)
-			classification := ClassifyError(ctx)
-
-			if classification == ErrorClassNoise {
-				return
+		if _, ok := e.ErrorKind.(*kind.PropertyNames); ok {
+			continue // The validator supplies the offending key separately.
+		}
+		if len(e.Causes) > 0 {
+			switch e.ErrorKind.(type) {
+			case *kind.OneOf, *kind.AnyOf:
+				item.alternative = e
 			}
+			for _, cause := range e.Causes {
+				pending = append(pending, pendingError{err: cause, alternative: item.alternative})
+			}
+			continue
+		}
+		ctx := NewErrorContext(e)
+		classification := ClassifyError(ctx)
+		if classification == ErrorClassNoise {
+			continue
+		}
+		pointer := instancePointer(e.InstanceLocation)
+		leaves = append(leaves, schemaLeafError{err: e, alternative: item.alternative, message: "`" + pointer + "` " + defaultFormatter.Format(ctx)})
+		if classification == ErrorClassHighPriority {
+			highPriority[errorLocation{item.alternative, pointer}] = true
+		}
+	}
 
-			pathHash := hashInstanceLocation(ctx.InstanceLocation)
-
-			// seenPaths prevents low-priority errors for paths that already have high-priority errors
-			if classification == ErrorClassHighPriority {
-				if !seenPaths[pathHash] {
-					addUniqueError(&highPriority, seen, ctx)
-					seenPaths[pathHash] = true
+	seen := make(map[string]bool)
+	filtered := leaves[:0]
+	for _, leaf := range leaves {
+		ctx := NewErrorContext(leaf.err)
+		if ClassifyError(ctx) == ErrorClassLowPriority {
+			location := errorLocation{leaf.alternative, instancePointer(leaf.err.InstanceLocation)}
+			suppressed := highPriority[location]
+			// Rejected alternatives can fail an enum below a missing required field.
+			// Scope ancestor suppression to the nearest oneOf/anyOf error tree.
+			for !suppressed && location.alternative != nil {
+				slash := strings.LastIndexByte(location.pointer, '/')
+				if slash < 0 {
+					break
 				}
-			} else if !seenPaths[pathHash] {
-				addUniqueError(&lowPriority, seen, ctx)
+				location.pointer = location.pointer[:slash]
+				suppressed = highPriority[location]
+			}
+			if suppressed {
+				continue
 			}
 		}
-
-		for _, cause := range e.Causes {
-			extract(cause, depth+1)
+		if !seen[leaf.message] {
+			seen[leaf.message] = true
+			filtered = append(filtered, leaf)
 		}
 	}
+	sort.Slice(filtered, func(i, j int) bool { return filtered[i].message < filtered[j].message })
+	return filtered
+}
 
-	extract(err, 0)
-
-	if len(highPriority) > 0 {
-		return highPriority
+func instancePointer(path []string) string {
+	var pointer strings.Builder
+	for _, segment := range path {
+		pointer.WriteByte('/')
+		pointer.WriteString(strings.ReplaceAll(strings.ReplaceAll(segment, "~", "~0"), "/", "~1"))
 	}
-	return lowPriority
+	return pointer.String()
+}
+
+func buildSchemaValidationResult(failure *errors.SchemaValidationFailure, rule *model.Rule, root *yaml.Node) model.RuleFunctionResult {
+	location := jsonPointerToJSONPath(instancePointer(failure.InstancePath), root)
+	node := resolveInstanceNode(root, failure.InstancePath)
+	if node == nil {
+		node = &yaml.Node{Line: failure.Line, Column: failure.Column}
+	}
+	reason := failure.Reason
+	if isNotValidationError(failure) {
+		reason = formatSchemaValidationReason(failure, "violates `not`")
+	}
+	if reason == "" {
+		reason = "schema validation failed"
+	}
+	res := model.RuleFunctionResult{
+		Message:   "schema invalid: " + reason,
+		StartNode: node,
+		EndNode:   vacuumUtils.BuildEndNode(node),
+		Path:      location,
+		Paths:     []string{location},
+		Rule:      rule,
+	}
+	// Repair only the authored array identified by the validator's instance path.
+	if strings.HasSuffix(failure.KeywordLocation, "/uniqueItems") {
+		res.RepairNode = validationInstanceNode(root, failure.InstancePath)
+		res.DiagnosticCode = "schema-unique-items"
+	}
+	return res
 }
 
 // errorKindToString converts a jsonschema ErrorKind to a human-readable string.
 // Deprecated: Use DefaultErrorFormatter.Format instead.
 func errorKindToString(ek jsonschema.ErrorKind) string {
 	return DefaultErrorFormatter{}.Format(ErrorContext{ErrorKind: ek})
+}
+
+func validationInstanceNode(root *yaml.Node, path []string) *yaml.Node {
+	node := documentContentNode(root)
+	for _, token := range path {
+		if node == nil {
+			return nil
+		}
+		if node.Kind == yaml.SequenceNode {
+			i, err := strconv.Atoi(token)
+			if err != nil || i < 0 || i >= len(node.Content) || strconv.Itoa(i) != token {
+				return nil
+			}
+			node = node.Content[i]
+		} else {
+			node = mappingValueNode(node, token)
+		}
+	}
+	return node
 }

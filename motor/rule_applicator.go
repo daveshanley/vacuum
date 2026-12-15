@@ -14,11 +14,14 @@ import (
 	"maps"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/daveshanley/vacuum/motor/autofix/runtime"
 
 	vacuumUtils "github.com/daveshanley/vacuum/utils"
 	v3 "github.com/pb33f/libopenapi/datamodel/high/v3"
@@ -27,6 +30,7 @@ import (
 	arazzo_context "github.com/daveshanley/vacuum/arazzo"
 	asyncapi_context "github.com/daveshanley/vacuum/asyncapi"
 	"github.com/daveshanley/vacuum/functions"
+	openapi_functions "github.com/daveshanley/vacuum/functions/openapi"
 	schemautil "github.com/daveshanley/vacuum/jsonschema"
 	"github.com/daveshanley/vacuum/model"
 	"github.com/daveshanley/vacuum/rulesets"
@@ -59,6 +63,8 @@ type RuleLookupError struct {
 // document edits remain private until the complete rule succeeds. Other objects
 // exposed through RuleFunctionContext remain caller-owned and must not be mutated.
 type ExecutionOptions struct {
+	// Contract selects the rule contract; empty uses the loaded ruleset contract.
+	Contract model.Contract
 	// ReportFunctionErrors asks supporting functions to report runtime failures as
 	// execution errors in addition to their legacy diagnostic output.
 	ReportFunctionErrors bool
@@ -106,6 +112,7 @@ type RuleSetExecution struct {
 	BuildDeepGraph                  bool                             // Build a deep graph of the document, all paths in the graph will be followed, no caching on schemas. (default is false). Required when using ignore files as an object can be referenced in multiple places.
 	ExtractReferencesSequentially   bool                             // Extract references sequentially, defaults to false, can be slow.
 	ExtractReferencesFromExtensions bool                             // Extract references from extension objects (x-), this may pull in all kinds of non-parsable files in.
+	RepairIgnores                   model.IgnoredItems               // Ignore-file selections used by the explicit repair API.
 	ApplyAutoFixes                  bool                             // Apply auto-fixes for rules that support it
 	CanonicalDocument               *yaml.Node                       // The single source of truth for all modifications
 
@@ -126,17 +133,24 @@ type RuleSetExecution struct {
 	FetchConfig *vacuumUtils.FetchConfig
 
 	// Turbo mode and experimental optimization flags
-	TurboMode         bool // Skip expensive rules and inline ignore checks
-	SkipResolve       bool // Skip second-pass reference resolution
-	SkipCircularCheck bool // Skip circular reference result injection
-	SkipSchemaErrors  bool // Skip schema build error injection
-	SpecFormat        string
-	ruleWaitGroup     sync.WaitGroup
-	activeRuleWorkers atomic.Int64
+	TurboMode            bool // Skip expensive rules and inline ignore checks
+	SkipResolve          bool // Skip second-pass reference resolution
+	SkipCircularCheck    bool // Skip circular reference result injection
+	SkipSchemaErrors     bool // Skip schema build error injection
+	SpecFormat           string
+	CaptureRepairSources bool // Capture dependency bytes and exhaustive findings for reviewed fixes.
+	ruleWaitGroup        sync.WaitGroup
+	activeRuleWorkers    atomic.Int64
 }
 
 // RuleSetExecutionResult returns the results of running the ruleset against the supplied spec.
 type RuleSetExecutionResult struct {
+	// RepairIgnoresApplied prevents path-based ignores from being reapplied after edits move nodes.
+	RepairIgnoresApplied bool
+
+	// RepairWarnings explain declined candidate edits; baseline lint results remain valid.
+	RepairWarnings []string
+
 	RuleSetExecution *RuleSetExecution                // The execution struct that was used invoking the result.
 	Results          []model.RuleFunctionResult       // The results of the execution.
 	IgnoredResults   []model.RuleFunctionResult       // Results that were ignored due to inline ignore directives.
@@ -150,6 +164,7 @@ type RuleSetExecutionResult struct {
 	Arazzo           *arazzo_context.Context          // Arazzo context and validation coverage.
 	AsyncAPI         *asyncapi_context.Context        // The AsyncAPI context created for AsyncAPI execution.
 	ModifiedSpec     []byte                           // The spec with autofix changes applied (if any fixes were made).
+	RepairSources    *runtime.Sources                 // Frozen Arazzo dependency bytes; valid until ReleaseOwnedResources.
 	ownedDocument    libopenapi.Document
 	unresolvedDoc    libopenapi.Document
 	ownedIndex       *index.SpecIndex
@@ -173,7 +188,9 @@ func (r *RuleSetExecutionResult) HasTruncatedPaths() bool {
 }
 
 type ruleContext struct {
-	reportFunctionErrors bool
+	exhaustiveRepairFindings bool
+	contract                 model.Contract
+	reportFunctionErrors     bool
 
 	evidence    *RuleEvidence
 	sampleLimit int
@@ -215,7 +232,7 @@ type ruleContext struct {
 	runGuard           *ruleRunGuard
 	executionContext   context.Context
 	autoFixGate        chan struct{}
-	autoFixState       *autoFixState
+	autoFixState       *runtime.State
 }
 
 func (e *RuleLookupError) Error() string {
@@ -259,7 +276,8 @@ func buildLocationString(line, column int) string {
 	return builder.String()
 }
 
-func cloneDocumentConfiguration(config *datamodel.DocumentConfiguration) *datamodel.DocumentConfiguration {
+// CloneDocumentConfiguration copies configuration values that can be changed by a run.
+func CloneDocumentConfiguration(config *datamodel.DocumentConfiguration) *datamodel.DocumentConfiguration {
 	if config == nil {
 		return datamodel.NewDocumentConfiguration()
 	}
@@ -362,6 +380,7 @@ func (r *RuleSetExecutionResult) release(clearCaches bool) {
 		r.ModifiedSpec = nil
 		r.AsyncAPI = nil
 		r.Arazzo = nil
+		r.RepairSources = nil
 		r.ownedDocument = nil
 		r.unresolvedDoc = nil
 		r.ownedIndex = nil
@@ -522,6 +541,43 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 	if executionOptions != nil {
 		opts = *executionOptions
 	}
+	if opts.Contract == model.NativeContract && execution.RuleSet != nil {
+		opts.Contract = execution.RuleSet.Contract
+	}
+	var openLintSource *datamodel.SpecInfo
+	var parserResults []model.RuleFunctionResult
+	if opts.Contract == model.OpenLintV1Draft {
+		copyExecution := copyExecutionConfig(execution)
+		copyExecution.SkipDocumentCheck = true
+		execution = copyExecution
+		opts.ReportFunctionErrors = true
+		control.reportFunctionErrors = true
+		var valid bool
+		openLintSource, parserResults, valid = parseOpenLintDocument(execution.Spec)
+		if !valid {
+			return &RuleSetExecutionResult{RuleSetExecution: execution, SpecInfo: openLintSource, Results: parserResults}
+		}
+		var declared []string
+		var matches map[string]bool
+		prepared, err := execution.RuleSet.ForOpenLintDocument(control.Context(), execution.SpecFileName, func(formats []string) map[string]bool {
+			declared = formats
+			matches = detectOpenLintFormats(openLintSource.RootNode, formats)
+			return matches
+		})
+		if err != nil {
+			return executionErrorResult(execution, control, &RuleExecutionError{Kind: RuleErrorConfiguration, Err: err})
+		}
+		execution.RuleSet = prepared
+		execution.SpecInfo = openLintSource
+		parserResults = append(parserResults, openLintParserDiagnostics(openLintSource.RootNode, prepared)...)
+		anyFormat := false
+		for _, matches := range matches {
+			anyFormat = anyFormat || matches
+		}
+		if len(declared) > 0 && !anyFormat {
+			parserResults = append(parserResults, openLintDiagnostic("unrecognized-format", "warn", "Document does not match the declared formats", "$", nil))
+		}
+	}
 	if execution.RuleSet != nil && execution.RuleSet.Executable != nil {
 		bound, closeScope, err := bindExecutableRuleset(execution, control)
 		if err != nil {
@@ -535,20 +591,27 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 			return executionErrorResult(execution, control, errs...)
 		}
 	}
+	if opts.Contract == model.OpenLintV1Draft {
+		if errs := ValidateRuleSet(execution.RuleSet, execution.CustomFunctions); len(errs) > 0 {
+			return executionErrorResult(execution, control, errs...)
+		}
+	}
 	now := time.Now()
 	builtinFunctions := functions.MapBuiltinFunctions()
 	if errs := validateRuleFunctions(execution.RuleSet, builtinFunctions, execution.CustomFunctions); len(errs) > 0 {
 		return &RuleSetExecutionResult{RuleSetExecution: execution, Errors: errs}
 	}
-	var ruleResults []model.RuleFunctionResult
+	ruleResults := parserResults
 	var ignoredResults []model.RuleFunctionResult
 	var fixedResults []model.RuleFunctionResult
 
-	if arazzoResult, handled := applyArazzoRulesToRuleSet(execution, &opts, builtinFunctions, control); handled {
-		return arazzoResult
-	}
-	if asyncResult, handled := applyAsyncAPIRulesToRuleSet(execution, &opts, builtinFunctions, control); handled {
-		return asyncResult
+	if opts.Contract != model.OpenLintV1Draft {
+		if arazzoResult, handled := applyArazzoRulesToRuleSet(execution, &opts, builtinFunctions, control); handled {
+			return arazzoResult
+		}
+		if asyncResult, handled := applyAsyncAPIRulesToRuleSet(execution, &opts, builtinFunctions, control); handled {
+			return asyncResult
+		}
 	}
 	if controlErr := control.Err(); controlErr != nil {
 		return executionErrorResult(execution, control)
@@ -625,8 +688,8 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 	docConfigResolved.RemoteURLHandler = vacuumUtils.CreateRemoteURLHandlerWithContext(control.Context(), httpClient)
 	reusableRemoteURLHandler = vacuumUtils.CreateRemoteURLHandler(httpClient)
 	if execution.RolodexFS != nil {
-		docConfigResolved.RemoteURLHandler = remoteFSHandler(control.Context(), execution.RolodexFS)
-		reusableRemoteURLHandler = remoteFSHandler(context.Background(), execution.RolodexFS)
+		docConfigResolved.RemoteURLHandler = RemoteFSHandler(control.Context(), execution.RolodexFS)
+		reusableRemoteURLHandler = RemoteFSHandler(context.Background(), execution.RolodexFS)
 	}
 
 	if execution.Base != "" {
@@ -747,22 +810,58 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 
 	var specInfo *datamodel.SpecInfo
 	var specInfoUnresolved *datamodel.SpecInfo
-	if docResolved == nil {
+	// V3 models built while the other document was still parsing; see prebuildV3Model.
+	var resolvedV3, unresolvedV3 prebuiltV3Model
+	if openLintSource != nil {
+		specInfoUnresolved = openLintSource
+		// Resolution mutates nodes, so keep an independent graph. Clone the
+		// parsed tree instead of decoding the same bytes and strings twice.
+		resolvedInfo := *openLintSource
+		resolvedInfo.RootNode = utils.CloneYAMLNode(openLintSource.RootNode)
+		specInfo = &resolvedInfo
+		indexConfig.SpecInfo = specInfo
+		indexConfigUnresolved.SpecInfo = specInfoUnresolved
+	} else if docResolved == nil {
 		var resolvedErr error
 		var unresolvedErr error
 		var builtResolvedDoc libopenapi.Document
 		var builtUnresolvedDoc libopenapi.Document
 
+		// Building a model reads referenced files. A supplied RolodexFS is shared by both documents and may not be
+		// safe for concurrent use, so with one the models are built one after the other, as before.
+		prebuild := execution.RolodexFS == nil
+
+		dc := docConfigUnresolved
+		dc.SkipCircularReferenceCheck = false
+		if dc.BaseURL != nil {
+			// Building a model trims the base URL's path in place, and both documents build at the same time, so
+			// the unresolved document gets its own copy, made before either build starts.
+			baseURL := *dc.BaseURL
+			dc.BaseURL = &baseURL
+		}
+
 		wg := conc.WaitGroup{}
 
 		wg.Go(func() {
 			builtResolvedDoc, resolvedErr = libopenapi.NewDocumentWithConfiguration(execution.Spec, docConfigResolved)
+			if resolvedErr == nil && prebuild {
+				resolvedV3 = prebuildV3Model(builtResolvedDoc, execution.SpecFormat, control)
+			}
 		})
 
 		wg.Go(func() {
-			dc := docConfigUnresolved
-			dc.SkipCircularReferenceCheck = false
 			builtUnresolvedDoc, unresolvedErr = libopenapi.NewDocumentWithConfiguration(execution.Spec, &dc)
+			if unresolvedErr != nil {
+				return
+			}
+			if info := builtUnresolvedDoc.GetSpecInfo(); control.Err() == nil && prepareDocumentSchema(execution, opts, info) {
+				// The document schema rule reads the unresolved document's JSON view. Build it while the models
+				// build; wg.Wait below joins it, so the document is never released while it is read.
+				wg.Go(func() { prepareDocumentSchemaValidation(info) })
+			}
+			if prebuild {
+				unresolvedV3 = prebuildV3Model(builtUnresolvedDoc, execution.SpecFormat, control)
+			}
 		})
 		wg.Wait()
 
@@ -783,11 +882,11 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 
 	} else {
 
-		suppliedDocConfig := cloneDocumentConfiguration(docResolved.GetConfiguration())
-		docConfigResolved = cloneDocumentConfiguration(suppliedDocConfig)
+		suppliedDocConfig := CloneDocumentConfiguration(docResolved.GetConfiguration())
+		docConfigResolved = CloneDocumentConfiguration(suppliedDocConfig)
 		reusableRemoteURLHandler = docConfigResolved.RemoteURLHandler
 		docConfigResolved.ResolveNestedRefsWithDocumentContext = suppliedDocConfig.ResolveNestedRefsWithDocumentContext || opts.NestedRefsDocContext
-		docConfigUnresolved = *cloneDocumentConfiguration(suppliedDocConfig)
+		docConfigUnresolved = *CloneDocumentConfiguration(suppliedDocConfig)
 		docConfigUnresolved.ResolveNestedRefsWithDocumentContext = false
 		if docConfigResolved.Logger == nil {
 			docConfigResolved.Logger = indexConfig.Logger
@@ -843,14 +942,17 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 	var indexResolved *index.SpecIndex
 	var indexUnresolved *index.SpecIndex
 
-	version := docResolved.GetVersion()
-	if isJSONSchemaFormat(execution.SpecFormat) {
+	version := ""
+	if docResolved != nil {
+		version = docResolved.GetVersion()
+	}
+	if IsJSONSchemaFormat(execution.SpecFormat) || opts.Contract == model.OpenLintV1Draft {
 		version = ""
 	}
 
 	// When skip-check is enabled, the document version might not be detected
 	// but we still need to know if it's OAS2 or OAS3 for rule filtering
-	if version == "" && execution.SkipDocumentCheck && specInfo != nil && !isJSONSchemaFormat(execution.SpecFormat) {
+	if version == "" && execution.SkipDocumentCheck && specInfo != nil && !IsJSONSchemaFormat(execution.SpecFormat) && opts.Contract != model.OpenLintV1Draft {
 		// Try to detect the version from the spec directly
 		if specInfo.SpecType != "" {
 			if strings.HasPrefix(strings.ToLower(specInfo.SpecType), "swagger") {
@@ -980,19 +1082,30 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 			now = time.Now()
 			var mod *libopenapi.DocumentModel[v3.Document]
 
-			_, resolvedModelErrors = docResolved.BuildV3Model()
+			took := resolvedV3.took
+			if resolvedV3.built {
+				resolvedModelErrors = resolvedV3.errs
+			} else {
+				_, resolvedModelErrors = docResolved.BuildV3Model()
+				took = time.Since(now)
+			}
 
 			rolodexResolved = docResolved.GetRolodex()
 			if cancelled := cancelledPreparation(); cancelled != nil {
 				return cancelled
 			}
 
-			then := time.Since(now).Milliseconds()
-			indexConfig.Logger.Debug("built resolved model", "ms", then)
+			indexConfig.Logger.Debug("built resolved model", "ms", took.Milliseconds(), "prebuilt", resolvedV3.built)
 
 			now = time.Now()
 			var errs error
-			mod, errs = docUnresolved.BuildV3Model()
+			took = unresolvedV3.took
+			if unresolvedV3.built {
+				mod, errs = unresolvedV3.model, unresolvedV3.errs
+			} else {
+				mod, errs = docUnresolved.BuildV3Model()
+				took = time.Since(now)
+			}
 			if mod != nil {
 				v3DocumentModel = &mod.Model
 			} else {
@@ -1005,8 +1118,7 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 				return cancelled
 			}
 
-			then = time.Since(now).Milliseconds()
-			indexConfig.Logger.Debug("built unresolved model", "ms", then)
+			indexConfig.Logger.Debug("built unresolved model", "ms", took.Milliseconds(), "prebuilt", unresolvedV3.built)
 
 			if rolodexResolved != nil {
 				indexResolved = rolodexResolved.GetRootIndex()
@@ -1093,7 +1205,10 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		})
 
 		wg.Go(func() {
-			unResInfo, _ := datamodel.ExtractSpecInfo(*specInfo.SpecBytes)
+			unResInfo := specInfoUnresolved
+			if unResInfo == nil {
+				unResInfo, _ = datamodel.ExtractSpecInfo(*specInfo.SpecBytes)
+			}
 			rolodexUnresolved, unresolvedRolodexErr = BuildRolodexFromIndexConfig(&unresRoloConfig, execution.RolodexFS)
 			if unresolvedRolodexErr != nil || rolodexUnresolved == nil {
 				return
@@ -1126,7 +1241,7 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		if cancelled := cancelledPreparation(); cancelled != nil {
 			return cancelled
 		}
-		if isJSONSchemaFormat(execution.SpecFormat) && indexUnresolved != nil {
+		if IsJSONSchemaFormat(execution.SpecFormat) && indexUnresolved != nil {
 			// JSON Schema Doctor models are inseparable from libopenapi's rolodex/index pipeline.
 			// The rolodex owns reference discovery, resolution state, origins and circulars; Doctor only models
 			// the indexed schema tree so rules can work against the same object graph as OpenAPI schema rules.
@@ -1180,7 +1295,7 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		},
 		HowToFix: "Ensure that all $ref values are resolvable and locatable within a local or remote document. " + CircularReferencesFix,
 	}
-	if isJSONSchemaFormat(execution.SpecFormat) {
+	if IsJSONSchemaFormat(execution.SpecFormat) {
 		resolvingRule = schemautil.NewReferenceValidationRule()
 	}
 
@@ -1220,7 +1335,7 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		HowToFix: "An index is required to use vacuum. If an index cannot be created then the file cannot be read, or the OpenAPI version is not supported." +
 			" Check your version of OpenAPI to start and if that looks correct, check the syntax of the document.",
 	}
-	if isJSONSchemaFormat(execution.SpecFormat) {
+	if IsJSONSchemaFormat(execution.SpecFormat) {
 		indexBuildRule.Name = "Check that an index can be created from the JSON Schema document"
 		indexBuildRule.Description = "vacuum must be able to index the JSON Schema document; if it cannot then it cannot be linted"
 		indexBuildRule.HowToFix = "An index is required to use vacuum. If an index cannot be created then the JSON Schema document cannot be read. Check the document syntax."
@@ -1244,9 +1359,19 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		HowToFix: CircularReferencesFix,
 	}
 
+	if opts.Contract == model.OpenLintV1Draft {
+		resolvingRule.Id = "invalid-ref"
+		resolvingRule.Severity = model.SeverityError
+	}
+	referenceDiagnostics := map[[2]int]bool{}
 	// add all resolving errors to the results.
 	for _, er := range resolvingErrors {
-		if isJSONSchemaFormat(execution.SpecFormat) && schemautil.IsDynamicScopeResolvingError(er) {
+		if opts.Contract == model.OpenLintV1Draft && er.CircularReference != nil {
+			// The resolver has already bounded the cycle. OpenLint treats a
+			// reference cycle as a graph edge, not an unresolved reference.
+			continue
+		}
+		if IsJSONSchemaFormat(execution.SpecFormat) && schemautil.IsDynamicScopeResolvingError(er) {
 			continue
 		}
 		res := model.RuleFunctionResult{
@@ -1267,6 +1392,9 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 			res.EndNode.Line = 1
 			res.EndNode.Column = 1
 		}
+		if opts.Contract == model.OpenLintV1Draft {
+			referenceDiagnostics[[2]int{res.StartNode.Line, res.StartNode.Column}] = true
+		}
 		ruleResults = append(ruleResults, res)
 	}
 
@@ -1275,7 +1403,7 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 	// RolodexFS (like bunkhouse's RevisionFS) is used, the same circular reference
 	// can be detected by both the root resolver and per-file resolvers, producing
 	// entries with different FullDefinition paths but identical Start.Definition.
-	if !execution.SkipCircularCheck {
+	if !execution.SkipCircularCheck && opts.Contract != model.OpenLintV1Draft {
 		seen := make(map[string]bool)
 		for _, cr := range circularReferences {
 			if seen[cr.Start.Definition] {
@@ -1308,7 +1436,10 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		for _, er := range indexResolved.GetReferenceIndexErrors() {
 			var idxError *index.IndexingError
 			errors.As(er, &idxError)
-			if isJSONSchemaFormat(execution.SpecFormat) && schemautil.IsDynamicScopeIndexingError(idxError) {
+			if opts.Contract == model.OpenLintV1Draft && idxError.Node != nil && referenceDiagnostics[[2]int{idxError.Node.Line, idxError.Node.Column}] {
+				continue
+			}
+			if IsJSONSchemaFormat(execution.SpecFormat) && schemautil.IsDynamicScopeIndexingError(idxError) {
 				continue
 			}
 			res := model.RuleFunctionResult{
@@ -1453,33 +1584,35 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 				}
 
 				return ruleContext{
-					rule:               rule,
-					specNode:           ruleSpecNode,
-					specNodeUnresolved: execution.CanonicalDocument,
-					builtinFunctions:   builtinFunctions,
-					specInfo:           info,
-					index:              ruleIndex,
-					indexUnresolved:    indexUnresolved,
-					document:           ruleDocument,
-					drDocument:         drDocument,
-					customFunctions:    execution.CustomFunctions,
-					autoFixFunctions:   execution.AutoFixFunctions,
-					panicFunc:          execution.PanicFunction,
-					silenceLogs:        execution.SilenceLogs,
-					skipDocumentCheck:  execution.SkipDocumentCheck,
-					logger:             docConfigResolved.Logger,
-					nodeLookupTimeout:  execution.NodeLookupTimeout,
-					ruleTimeout:        execution.Timeout,
-					applyAutoFixes:     execution.ApplyAutoFixes,
-					resolvedExecution:  ruleResolved,
-					fetchConfig:        execution.FetchConfig,
-					turboMode:          execution.TurboMode,
-					hasInlineIgnores:   specHasInlineIgnores,
-					ignoreIndex:        ignoreIdx,
-					schemaPathCache:    &schemaPathCache,
-					messageUpdates:     messageUpdates,
-					ruleJSONPathCache:  &ruleJSONPathCache,
-					expandedAliases:    resolvedAliases,
+					exhaustiveRepairFindings: execution.CaptureRepairSources,
+					contract:                 opts.Contract,
+					rule:                     rule,
+					specNode:                 ruleSpecNode,
+					specNodeUnresolved:       execution.CanonicalDocument,
+					builtinFunctions:         builtinFunctions,
+					specInfo:                 info,
+					index:                    ruleIndex,
+					indexUnresolved:          indexUnresolved,
+					document:                 ruleDocument,
+					drDocument:               drDocument,
+					customFunctions:          execution.CustomFunctions,
+					autoFixFunctions:         execution.AutoFixFunctions,
+					panicFunc:                execution.PanicFunction,
+					silenceLogs:              execution.SilenceLogs,
+					skipDocumentCheck:        execution.SkipDocumentCheck,
+					logger:                   docConfigResolved.Logger,
+					nodeLookupTimeout:        execution.NodeLookupTimeout,
+					ruleTimeout:              execution.Timeout,
+					applyAutoFixes:           execution.ApplyAutoFixes,
+					resolvedExecution:        ruleResolved,
+					fetchConfig:              execution.FetchConfig,
+					turboMode:                execution.TurboMode,
+					hasInlineIgnores:         specHasInlineIgnores,
+					ignoreIndex:              ignoreIdx,
+					schemaPathCache:          &schemaPathCache,
+					messageUpdates:           messageUpdates,
+					ruleJSONPathCache:        &ruleJSONPathCache,
+					expandedAliases:          resolvedAliases,
 				}
 			},
 		)
@@ -1507,24 +1640,60 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 		}
 	}
 
+	pathRolodex := rolodexResolved
+	if opts.Contract == model.OpenLintV1Draft {
+		if !execution.SkipResolve {
+			relocateOpenLintResolvedContainers(ruleResults, rolodexResolved, execution.SpecFileName, opts.ResolveAllRefs)
+		}
+		// OpenLint findings keep their selected path. Native reference-alias
+		// expansion adds use-site paths and can replace the authored location.
+		// Reference validation above and external source mapping below still run.
+		pathRolodex = nil
+	}
 	ruleResults = finalizeResultPaths(
 		ruleResults,
 		specNodeResolved,
 		execution.CanonicalDocument,
 		execution.SpecFileName,
-		rolodexResolved,
+		pathRolodex,
 		resolvedAliases,
-		true,
+		true, execution.CaptureRepairSources,
 	)
 
 	then = time.Since(now).Milliseconds()
 	indexConfig.Logger.Debug("applied all rules and completed", "ms", then)
 
-	modifiedSpec, marshalErr := marshalFixedDocument(execution.CanonicalDocument, len(fixedResults))
+	modifiedSpec, marshalErr := runtime.MarshalDocument(execution.CanonicalDocument, len(fixedResults), execution.Spec)
 	if marshalErr != nil {
+		marshalErr = &RuleExecutionError{Kind: RuleErrorAutoFix, Err: marshalErr}
 		errs = append(errs, marshalErr)
 	}
 
+	if opts.Contract == model.OpenLintV1Draft {
+		kept := ruleResults[:0]
+		locations := newOpenLintSourceLocations(openLintSource, execution.SpecFileName, rolodexUnresolved, rolodexResolved)
+		locations.setRootResultPaths(openLintSource.RootNode, ruleResults, opts.ResolveAllRefs)
+		for _, finding := range ruleResults {
+			if err := locations.setResultLocation(&finding); err != nil {
+				errs = append(errs, &RuleExecutionError{Kind: RuleErrorFunction, RuleID: finding.RuleId, Err: err})
+				continue
+			}
+			path := openLintPathSegments(finding.Path)
+			severity := execution.RuleSet.OpenLintSeverity(finding.RuleId, path, finding.Rule.Severity)
+			if severity == "off" {
+				continue
+			}
+			if severity != finding.Rule.Severity {
+				rule := *finding.Rule
+				rule.Severity = severity
+				finding.Rule = &rule
+				finding.RuleSeverity = severity
+			}
+			finding.RangeIsZeroBased = true
+			kept = append(kept, finding)
+		}
+		ruleResults = kept
+	}
 	result := preparedResult(errs)
 	result.Results = ruleResults
 	result.IgnoredResults = ignoredResults
@@ -1540,6 +1709,54 @@ func rolodexMetrics(rolodex *index.Rolodex) (int, int64) {
 	return rolodex.RolodexTotalFiles(), rolodex.RolodexFileSize()
 }
 
+// prebuiltV3Model is a V3 model built right after parsing, so the resolved and unresolved models build at the same
+// time. BuildV3Model returns a cached model with no errors on a second call, so the errors of the first call are kept.
+type prebuiltV3Model struct {
+	model *libopenapi.DocumentModel[v3.Document]
+	errs  error
+	took  time.Duration // measured in the worker that built it, since the model step only reads the result
+	built bool
+}
+
+// prebuildV3Model builds doc's V3 model when the later model step would build exactly that: an OpenAPI 3 document
+// with no format override, since an override changes the format that BuildV3Model checks.
+func prebuildV3Model(doc libopenapi.Document, specFormat string, control *executionControl) prebuiltV3Model {
+	if doc == nil || specFormat != "" || !strings.HasPrefix(doc.GetVersion(), "3") || control.Err() != nil {
+		return prebuiltV3Model{}
+	}
+	start := time.Now()
+	model, errs := doc.BuildV3Model()
+	return prebuiltV3Model{model: model, errs: errs, took: time.Since(start), built: true}
+}
+
+// prepareDocumentSchemaValidation is the document schema warm-up; tests replace it to observe its lifetime.
+var prepareDocumentSchemaValidation = openapi_functions.PrepareDocumentSchemaValidation
+
+// Only warm the unresolved document for an unconditional root rule. Other selectors
+// can match nothing, so leave JSON conversion to the rule if it runs.
+func prepareDocumentSchema(execution *RuleSetExecution, opts ExecutionOptions, info *datamodel.SpecInfo) bool {
+	if opts.ResolveAllRefs || opts.NestedRefsDocContext || info == nil {
+		return false
+	}
+	format := execution.SpecFormat
+	if format == "" {
+		format = info.SpecFormat
+	}
+	return format != "" && ruleSetRunsRootFunction(execution.RuleSet, format, "oasDocumentSchema")
+}
+
+func ruleSetRunsRootFunction(rs *rulesets.RuleSet, format, name string) bool {
+	if rs == nil {
+		return false
+	}
+	for _, rule := range rs.Rules {
+		if rule != nil && rule.Given == "$" && ruleAppliesToFormat(rs, rule, format) && ruleUsesFunction(rule, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func applySpecFormatOverride(specInfo, specInfoUnresolved *datamodel.SpecInfo, override string) {
 	if override == "" {
 		return
@@ -1552,7 +1769,8 @@ func applySpecFormatOverride(specInfo, specInfoUnresolved *datamodel.SpecInfo, o
 	}
 }
 
-func isJSONSchemaFormat(format string) bool {
+// IsJSONSchemaFormat reports whether the format is a supported JSON Schema dialect.
+func IsJSONSchemaFormat(format string) bool {
 	return format == model.JSONSchema ||
 		format == model.JSONSchemaDraft2020 ||
 		format == model.JSONSchemaDraft2019 ||
@@ -1562,12 +1780,12 @@ func isJSONSchemaFormat(format string) bool {
 func runRule(ctx ruleContext) {
 	completed := false
 	if ctx.applyAutoFixes {
-		ctx.autoFixState = &autoFixState{}
+		ctx.autoFixState = &runtime.State{}
 		defer func() {
 			if completed {
-				commitAutoFixes(ctx)
+				runtime.Commit(ctx.autoFixContext())
 			}
-			releaseAutoFixes(ctx)
+			runtime.Release(ctx.autoFixContext())
 		}()
 	}
 
@@ -1615,7 +1833,7 @@ func runRule(ctx ruleContext) {
 			// bounded lookup behavior required for untrusted custom rulesets.
 			// A failed lookup must not change the rule's reference-resolution semantics.
 			nodes, err = findRuleGivenNodes(
-				ctx.specNode, givenPath, ctx.nodeLookupTimeout, ctx.ruleJSONPathCache)
+				ctx.specNode, givenPath, ctx.nodeLookupTimeout, ctx.ruleJSONPathCache, ctx.contract)
 
 		} else {
 			// if we're looking for the root, don't bother looking, we already have it.
@@ -1686,33 +1904,30 @@ func resolveRuleGivenPaths(rule *model.Rule, expandedAliases map[string][]string
 
 func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.Node) *[]model.RuleFunctionResult {
 
-	ruleFunction := ctx.builtinFunctions.FindFunction(ruleAction.Function)
-	// not found, check if it's been registered as a custom function
-	if ruleFunction == nil {
-		if ctx.customFunctions != nil {
-			if ctx.customFunctions[ruleAction.Function] != nil {
-				ruleFunction = ctx.customFunctions[ruleAction.Function]
-			}
-		}
-	}
+	ruleFunction := lookupRuleFunction(ctx.contract, ctx.builtinFunctions, ctx.customFunctions, ruleAction.Function)
 
 	if ruleFunction != nil {
 
 		rfc := model.RuleFunctionContext{
-			ExecutionContext: ctx.executionContext,
-			ExecutionRoot:    ctx.specNode,
-			Options:          ruleAction.FunctionOptions,
-			RuleAction:       &ruleAction,
-			Rule:             ctx.rule,
-			Given:            ctx.rule.Given,
-			Index:            ctx.index,
-			SpecInfo:         ctx.specInfo,
-			Document:         ctx.document,
-			DrDocument:       ctx.drDocument,
-			Logger:           ctx.logger,
-			FetchConfig:      ctx.fetchConfig,
-			SchemaPathCache:  ctx.schemaPathCache,
-			RuleTimeout:      ctx.ruleTimeout,
+			ExhaustiveRepairFindings: ctx.exhaustiveRepairFindings,
+			Contract:                 ctx.contract,
+			ExecutionContext:         ctx.executionContext,
+			ExecutionRoot:            ctx.specNode,
+			Options:                  ruleAction.FunctionOptions,
+			RuleAction:               &ruleAction,
+			Rule:                     ctx.rule,
+			Given:                    ctx.rule.Given,
+			Index:                    ctx.index,
+			SpecInfo:                 ctx.specInfo,
+			Document:                 ctx.document,
+			DrDocument:               ctx.drDocument,
+			Logger:                   ctx.logger,
+			FetchConfig:              ctx.fetchConfig,
+			SchemaPathCache:          ctx.schemaPathCache,
+			RuleTimeout:              ctx.ruleTimeout,
+		}
+		if ctx.contract == model.OpenLintV1Draft {
+			rfc.AuthoredRoot = ctx.specNodeUnresolved
 		}
 		if ctx.reportFunctionErrors {
 			rfc.ReportError = func(err error) {
@@ -1744,17 +1959,41 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 			}
 			rfc.Rule = &rule
 		}
+		batch := vacuumUtils.IsBatchMode(ruleAction.FunctionOptions)
+		isKeyAction := ctx.contract == model.NativeContract && ruleAction.Field == "@key"
+		var keySources ruleKeySources
 		var messagePaths *vacuumUtils.NodePathIndex
 		runRule := func(selected []*yaml.Node) []model.RuleFunctionResult {
 			if ctx.evidence != nil {
 				ctx.evidence.Invocations++
 			}
-			results := ruleFunction.RunRule(selected, rfc)
+			invocation := rfc
+			if ctx.contract == model.OpenLintV1Draft && len(selected) == 1 {
+				if messagePaths == nil {
+					messagePaths = vacuumUtils.NodePathIndexForContext(invocation, ctx.specNode)
+				}
+				if path, ok := messagePaths.Lookup(selected[0]); ok {
+					invocation.Given = path
+				}
+			}
+			if isKeyAction && !batch && len(selected) == 1 {
+				node := selected[0]
+				invocation.MissingValue = (node.Kind == yaml.MappingNode || node.Kind == yaml.SequenceNode) && len(node.Content) == 0
+			}
+			results := ruleFunction.RunRule(selected, invocation)
+			if isKeyAction && len(results) > 0 {
+				locateKeyResults(results, invocation.KeyTargetPath, ctx.builtinFunctions.FindFunction(ruleAction.Function) == nil)
+			}
+			if ctx.contract == model.OpenLintV1Draft && ctx.rule.Message == "" && ctx.rule.Description != "" {
+				for i := range results {
+					results[i].Message = ctx.rule.Description
+				}
+			}
 			if templated {
 				if len(results) > 0 && messagePaths == nil && ruleMessageNeedsLocation(ctx.rule.Message) {
-					messagePaths = messagePathIndex(ctx.specNode, ctx.schemaPathCache)
+					messagePaths = vacuumUtils.NodePathIndexForContext(invocation, ctx.specNode)
 				}
-				formatRuleMessages(ctx, ruleAction, selected, results, messagePaths)
+				formatRuleMessages(ctx, ruleAction, selected, results, messagePaths, invocation.KeyTargetPath)
 			}
 			return results
 		}
@@ -1807,32 +2046,38 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 			// Filter out ignore nodes to prevent them from being processed by other rules
 			filteredNodes := filterIgnoreNodes(nodes)
 
-			// Check if batch mode is enabled for this rule
-			if vacuumUtils.IsBatchMode(ruleAction.FunctionOptions) {
-				// BATCH MODE: Pass all nodes to the function at once
-
-				// Pre-filter nodes for inline ignores (format already checked at rule level)
-				var batchNodes []*yaml.Node
-				for _, node := range filteredNodes {
-					// Check inline ignore (skip entirely when no x-lint-ignore keys exist in spec)
-					if ctx.hasInlineIgnores && ruleAction.Function != "arazzoDocument" && checkInlineIgnore(node, ctx.rule.Id) {
-						*ctx.ignoredResults = append(*ctx.ignoredResults, model.RuleFunctionResult{
-							Message:      "Rule ignored due to inline ignore directive",
-							RuleId:       ctx.rule.Id,
-							RuleSeverity: ctx.rule.Severity,
-							Rule:         ctx.rule,
-							StartNode:    node,
-							EndNode:      node,
-						})
-						continue
+			if ctx.hasInlineIgnores && ruleAction.Function != "arazzoDocument" {
+				filteredNodes = slices.DeleteFunc(filteredNodes, func(node *yaml.Node) bool {
+					if !checkInlineIgnore(node, ctx.rule.Id) {
+						return false
 					}
-
-					batchNodes = append(batchNodes, node)
+					*ctx.ignoredResults = append(*ctx.ignoredResults, model.RuleFunctionResult{
+						Message:      "Rule ignored due to inline ignore directive",
+						RuleId:       ctx.rule.Id,
+						RuleSeverity: ctx.rule.Severity,
+						Rule:         ctx.rule,
+						StartNode:    node,
+						EndNode:      node,
+					})
+					return true
+				})
+			}
+			selectedNodes := slices.Values(filteredNodes)
+			if isKeyAction {
+				lookup := nativeKeyPathLookup(ctx, rfc)
+				rfc.KeyTargetPath = func(target *yaml.Node) (string, bool) { return keySources.path(target, lookup) }
+				includeEmpty := ruleAction.Function == "defined" || ruleAction.Function == "truthy" || (ruleFunction.GetCategory() == model.FunctionCategoryCustomJS && !batch)
+				selectedNodes = keySources.targets(filteredNodes, includeEmpty, batch, lookup)
+				if batch {
+					filteredNodes = slices.Collect(selectedNodes)
 				}
-
-				// Only run if we have nodes to process
-				if len(batchNodes) > 0 {
-					runRuleResults := runRule(batchNodes)
+				selectedAction := ruleAction
+				selectedAction.Field = ""
+				rfc.RuleAction = &selectedAction
+			}
+			if batch {
+				if len(filteredNodes) > 0 {
+					runRuleResults := runRule(filteredNodes)
 
 					// Filter out results that should be ignored due to inline ignore directives
 					var filteredResults []model.RuleFunctionResult
@@ -1870,7 +2115,7 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 
 					// Apply auto-fix if available and enabled
 					if ctx.applyAutoFixes && ctx.rule.AutoFixFunction != "" {
-						applyAutoFixesToResults(ctx, filteredResults, &rfc)
+						runtime.Apply(ctx.autoFixContext(), filteredResults, &rfc)
 					} else {
 						*ctx.ruleResults = append(*ctx.ruleResults, filteredResults...)
 					}
@@ -1879,21 +2124,45 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 				// DEFAULT: Per-node invocation (original behavior)
 				// Iterate through nodes and supply them one at a time so we don't pollute each run
 				// (format already checked at rule level)
-				for _, node := range filteredNodes {
+				for node := range selectedNodes {
 
-					if ctx.hasInlineIgnores && ruleAction.Function != "arazzoDocument" && checkInlineIgnore(node, ctx.rule.Id) {
-						*ctx.ignoredResults = append(*ctx.ignoredResults, model.RuleFunctionResult{
-							Message:      "Rule ignored due to inline ignore directive",
-							RuleId:       ctx.rule.Id,
-							RuleSeverity: ctx.rule.Severity,
-							Rule:         ctx.rule,
-							StartNode:    node,
-							EndNode:      node,
-						})
-						continue
+					var runRuleResults []model.RuleFunctionResult
+					if ctx.contract == model.OpenLintV1Draft {
+						targets, err := openLintTargets(ctx, ruleAction, node)
+						if err != nil {
+							*ctx.errors = append(*ctx.errors, err)
+							continue
+						}
+						savedAction := rfc.RuleAction
+						selectedAction := *savedAction
+						selectedAction.Field = ""
+						rfc.RuleAction = &selectedAction
+						for _, target := range targets {
+							var results []model.RuleFunctionResult
+							if target == nil && ruleFunction.GetCategory() == model.FunctionCategoryCustomJS {
+								rfc.MissingValue = true
+								results = runRule([]*yaml.Node{node})
+								rfc.MissingValue = false
+							} else {
+								results = runRule([]*yaml.Node{target})
+							}
+							for i := range results {
+								if results[i].StartNode == nil {
+									results[i].StartNode = node
+									results[i].EndNode = vacuumUtils.BuildEndNode(node)
+								}
+								if target == nil {
+									if path, ok := messagePaths.Lookup(node); ok {
+										results[i].Path = path
+									}
+								}
+							}
+							runRuleResults = append(runRuleResults, results...)
+						}
+						rfc.RuleAction = savedAction
+					} else {
+						runRuleResults = runRule([]*yaml.Node{node})
 					}
-
-					runRuleResults := runRule([]*yaml.Node{node})
 
 					// Filter out results that should be ignored due to inline ignore directives
 					var filteredResults []model.RuleFunctionResult
@@ -1929,7 +2198,7 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 					}
 
 					if ctx.applyAutoFixes && ctx.rule.AutoFixFunction != "" {
-						applyAutoFixesToResults(ctx, filteredResults, &rfc)
+						runtime.Apply(ctx.autoFixContext(), filteredResults, &rfc)
 					} else {
 						*ctx.ruleResults = append(*ctx.ruleResults, filteredResults...)
 					}
@@ -2054,4 +2323,27 @@ func removeDuplicates(results *[]model.RuleFunctionResult, rse *RuleSetExecution
 	}
 
 	return &newResults
+}
+
+// autoFixContext lends the callback runtime only the state for this rule invocation.
+func (ctx ruleContext) autoFixContext() runtime.Context {
+	return runtime.Context{
+		Context: ctx.executionContext, Rule: ctx.rule, Functions: ctx.autoFixFunctions,
+		Root: ctx.specNodeUnresolved, Index: ctx.indexUnresolved,
+		Results: ctx.ruleResults, FixedResults: ctx.fixedResults, Errors: ctx.errors,
+		WrapError: func(err error) error {
+			return &RuleExecutionError{Kind: RuleErrorAutoFix, RuleID: ctx.rule.Id, Function: ctx.rule.AutoFixFunction, Err: err}
+		},
+		BeginSharedWork: ctx.runGuard.beginSharedWork, Gate: ctx.autoFixGate, State: ctx.autoFixState,
+		Resolved: ctx.resolvedExecution, SilenceLogs: ctx.silenceLogs, Logger: ctx.logger,
+	}
+}
+
+// RetainedDocument returns the validated document owned by this result.
+// The caller must not release it or use it after ReleaseOwnedResources.
+func (r *RuleSetExecutionResult) RetainedDocument() libopenapi.Document {
+	if r == nil {
+		return nil
+	}
+	return r.ownedDocument
 }

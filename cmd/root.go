@@ -90,6 +90,10 @@ func GetRootCommand() *cobra.Command {
 				tui.RenderError(err)
 				return err
 			}
+			if err := validateOpenLintCommand(cmd); err != nil {
+				return err
+			}
+			renderOpenLintContract(cmd)
 			StartUpdateCheck(cmd)
 			return nil
 		},
@@ -117,6 +121,7 @@ func GetRootCommand() *cobra.Command {
 	rootCmd.PersistentFlags().StringP("functions", "f", "", "Path to custom functions")
 	rootCmd.PersistentFlags().StringP("base", "p", "", "Override Base URL or path to use for resolving local file based or remote references")
 	rootCmd.PersistentFlags().BoolP("remote", "u", true, "Allow local files and remote (http) references to be looked up")
+	rootCmd.PersistentFlags().Bool("openlint", false, "Use OpenLint v1 draft (4e95c96) semantics; requires --ruleset")
 	rootCmd.PersistentFlags().BoolP("skip-check", "k", false, "Skip checking for a valid OpenAPI document, useful for linting fragments or non-OpenAPI documents")
 	rootCmd.PersistentFlags().BoolP("debug", "w", false, "Turn on debug logging")
 	rootCmd.PersistentFlags().IntP("timeout", "g", 5, "Rule timeout in seconds, default is 5 seconds")

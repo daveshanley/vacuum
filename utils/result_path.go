@@ -53,23 +53,49 @@ func CanonicalSchemaPath(path string) string {
 	if !strings.Contains(path, ".components.schemas.") && !strings.Contains(path, ".properties.") && !strings.Contains(path, ".patternProperties.") {
 		return path
 	}
+	if canonical := canonicalSchemaPath(path, false); canonical != "" {
+		return canonical
+	}
+	return path
+}
+
+// Reference paths also contain OpenAPI map keys. Match Doctor's bracket
+// notation so a default response and its generated alias count only once.
+func canonicalSchemaPath(path string, reference bool) string {
 	parsed, err := jsonpath.NewPath(path)
 	if err != nil || !parsed.IsSingular() {
-		return path
+		return ""
 	}
 	segments, err := parsed.GetSegmentInfo()
 	if err != nil {
-		return path
+		return ""
 	}
 	normalized := "$"
+	previousIsMapKey := false
+	callbackExpression := false
 	for i, segment := range segments {
 		if segment.Kind == jsonpath.SegmentKindArrayIndex {
+			previousIsMapKey = false
+			callbackExpression = false
 			normalized = AppendResultPathIndex(normalized, int(segment.Index))
 			continue
 		}
-		schemaName := i == 2 && segments[0].Key == "components" && segments[1].Key == "schemas"
-		propertyName := i > 0 && (segments[i-1].Key == "properties" || segments[i-1].Key == "patternProperties")
-		if (schemaName || propertyName) && IsSimpleResultPathKey(segment.Key) {
+		mapKey := callbackExpression || (i == 2 && segments[0].Key == "components" && (reference || segments[1].Key == "schemas"))
+		callbackExpression = false
+		// A component named "headers" must leave its own fields in dot notation.
+		if i > 0 && !previousIsMapKey {
+			switch segments[i-1].Key {
+			case "properties", "patternProperties":
+				mapKey = true
+			case "callbacks":
+				// The callback name and the expression below it are both keys.
+				mapKey, callbackExpression = reference, reference
+			case "responses", "headers", "webhooks", "content", "encoding":
+				mapKey = reference
+			}
+		}
+		previousIsMapKey = mapKey
+		if mapKey && IsSimpleResultPathKey(segment.Key) {
 			normalized += "['" + segment.Key + "']"
 		} else {
 			normalized = AppendResultPathSegment(normalized, segment.Key)

@@ -2,6 +2,7 @@ package jsruleset
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"encoding/json"
@@ -36,24 +37,39 @@ func (a *adapter) RunRule(nodes []*yaml.Node, rfc model.RuleFunctionContext) []m
 		s.current = &rfc
 		defer func() { s.current = nil }()
 		pathIndex := s.paths[rfc.ExecutionRoot]
-		if pathIndex == nil {
+		if pathIndex == nil && rfc.KeyTargetPath == nil {
 			pathIndex = nodePaths(rfc.ExecutionRoot)
 			s.paths[rfc.ExecutionRoot] = pathIndex
 		}
 		for _, node := range nodes {
 			segments, ok := pathIndex[node]
+			if rfc.KeyTargetPath != nil {
+				if path, found := rfc.KeyTargetPath(node); found {
+					var err error
+					segments, err = pathSegments(path)
+					if err != nil {
+						return err
+					}
+					ok = true
+				}
+			}
 			if !ok {
 				return fmt.Errorf("cannot locate JavaScript rule input in execution document")
 			}
 			segments = append([]any(nil), segments...)
 			selected := node
-			if rfc.RuleAction.Field != "" {
+			if rfc.MissingValue {
+				selected = nil
+			}
+			if !rfc.MissingValue && rfc.RuleAction.Field != "" {
 				field, err := pathSegments("$." + rfc.RuleAction.Field)
 				if err != nil {
 					return err
 				}
-				segments = append(segments, field...)
 				selected = exactNode(node, field)
+				if selected != nil || rfc.Contract != model.OpenLintV1Draft {
+					segments = append(segments, field...)
+				}
 			}
 
 			input := goja.Undefined()
@@ -122,7 +138,9 @@ func (a *adapter) RunRule(nodes []*yaml.Node, rfc model.RuleFunctionContext) []m
 					return fmt.Errorf("finding %d requires a string message", i)
 				}
 				resultPath := segments
+				explicitPath := false
 				if pv := item.Get("path"); pv != nil && !goja.IsUndefined(pv) {
+					explicitPath = true
 					p, ok := pv.(*goja.Object)
 					if !ok || p.ClassName() != "Array" {
 						return fmt.Errorf("finding path must be an array")
@@ -144,10 +162,18 @@ func (a *adapter) RunRule(nodes []*yaml.Node, rfc model.RuleFunctionContext) []m
 					}
 				}
 				located := locateNode(rfc.ExecutionRoot, resultPath)
-				if located == nil {
+				if rfc.Contract == model.OpenLintV1Draft {
+					located = exactNode(rfc.ExecutionRoot, resultPath)
+					for located == nil && len(resultPath) > 0 {
+						resultPath = resultPath[:len(resultPath)-1]
+						located = exactNode(rfc.ExecutionRoot, resultPath)
+					}
+				}
+				sameKey := rfc.KeyTargetPath != nil && (!explicitPath || slices.Equal(resultPath, segments))
+				if located == nil || sameKey {
 					located = node
 				}
-				results = append(results, model.RuleFunctionResult{Message: message, Path: resultPathString(resultPath), StartNode: located, EndNode: located, Rule: rfc.Rule})
+				results = append(results, model.RuleFunctionResult{Message: message, Path: resultPathString(resultPath), StartNode: located, EndNode: located, Rule: rfc.Rule, PathFromRuleGiven: sameKey})
 			}
 		}
 		return nil

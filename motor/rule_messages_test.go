@@ -9,6 +9,7 @@ import (
 	"github.com/daveshanley/vacuum/rulesets"
 	vacuumUtils "github.com/daveshanley/vacuum/utils"
 	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/libopenapi/datamodel"
 	"github.com/pb33f/testify/require"
 )
 
@@ -16,17 +17,17 @@ func TestMessagePathIndexSharesContextCache(t *testing.T) {
 	var root yaml.Node
 	require.NoError(t, yaml.Unmarshal([]byte("info: {title: test}"), &root))
 	var cache sync.Map
-	ctx := model.RuleFunctionContext{SchemaPathCache: &cache}
+	ctx := model.RuleFunctionContext{SchemaPathCache: &cache, SpecInfo: &datamodel.SpecInfo{SpecFormat: model.OAS2}}
+	lookup := nativeKeyPathLookup(ruleContext{specNode: &root}, ctx)
 	const callers = 32
 	indexes := make([]*vacuumUtils.NodePathIndex, callers)
 	var workers sync.WaitGroup
 	for i := range indexes {
 		workers.Go(func() {
 			if i%2 == 0 {
-				indexes[i] = messagePathIndex(&root, &cache)
-			} else {
-				indexes[i] = vacuumUtils.NodePathIndexForContext(ctx, &root)
+				lookup(root.Content[0].Content[1])
 			}
+			indexes[i] = vacuumUtils.NodePathIndexForContext(ctx, &root)
 		})
 	}
 	workers.Wait()
@@ -39,13 +40,14 @@ func TestMessagePathIndexSharesContextCache(t *testing.T) {
 	path, ok := indexes[0].Lookup(root.Content[0].Content[1])
 	require.True(t, ok)
 	require.Equal(t, "$.info", path)
-	require.NotSame(t, indexes[0], messagePathIndex(&yaml.Node{Kind: yaml.MappingNode}, &cache))
-	require.NotNil(t, messagePathIndex(&root, nil))
-	require.Nil(t, messagePathIndex(nil, &cache))
+	require.NotSame(t, indexes[0], vacuumUtils.NodePathIndexForContext(ctx, &yaml.Node{Kind: yaml.MappingNode}))
+	require.NotNil(t, vacuumUtils.NodePathIndexForContext(model.RuleFunctionContext{}, &root))
+	require.Nil(t, vacuumUtils.NodePathIndexForContext(ctx, nil))
 }
 
 func TestRuleMessageTemplates(t *testing.T) {
 	for _, tc := range []struct{ name, spec, given, field, function, template, want string }{
+		{"Swagger missing description", "swagger: '2.0'\ninfo: {title: test, version: '1'}\npaths: {}\n", "$.info", "description", "truthy", "{{path}}", "/info/description"},
 		{"issue 952", `tools: [{name: test, description: ''}]`, "$.tools[*]", "description", "truthy", "Tool '{{property}}' is empty", "Tool 'description' is empty"},
 		{"all variables", `tools: [{description: ''}]`, "$.tools[*]", "description", "truthy", "{{description}}|{{property}}|{{value}}|{{path}}|{{error}}", "required field|description||/tools/0/description|required field: `description` must be set"},
 		{"concrete selection", `tools: [{description: ''}]`, "$.tools[0]", "description", "truthy", "{{property}}|{{path}}", "description|/tools/0/description"},

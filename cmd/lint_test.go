@@ -185,7 +185,7 @@ func TestGetLintCommand_FixFileWarnsWhenNoReportedViolationsSupportAutoFix(t *te
 	output := stdout + stderr + b.String()
 	assert.Contains(t, output, "▲ No fixes were written to")
 	assert.Contains(t, output, fixPath)
-	assert.Contains(t, output, "none of the reported violations support auto-fix")
+	assert.Contains(t, output, "no eligible repairs passed verification")
 
 	_, statErr := os.Stat(fixPath)
 	assert.True(t, os.IsNotExist(statErr))
@@ -211,7 +211,7 @@ func TestGetLintCommand_FixWarnsWhenNoReportedViolationsSupportAutoFix(t *testin
 	require.NoError(t, err)
 	output := stdout + stderr + b.String()
 	assert.Contains(t, output, "▲ No fixes were applied")
-	assert.Contains(t, output, "none of the reported violations support auto-fix")
+	assert.Contains(t, output, "no eligible repairs passed verification")
 }
 
 func TestRenderNoFixesAppliedWarningRespectsOutputMode(t *testing.T) {
@@ -409,6 +409,49 @@ paths:
 	assert.NotContains(t, output, "vacuuming file")
 	assert.NotContains(t, output, "RULE")
 	assert.NotContains(t, output, "violations")
+}
+
+func TestGetLintCommand_GitHubAnnotations_BrokenRefIsError(t *testing.T) {
+	specPath := filepath.Join(t.TempDir(), "openapi.yaml")
+	writeTestFile(t, specPath, `
+openapi: 3.1.1
+info:
+  title: Example API
+  version: 1.0.0
+paths:
+  /items:
+    get:
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Missing"
+`)
+
+	cmd := GetLintCommand()
+	registerPersistentFlags(cmd)
+	cmd.SetOut(bytes.NewBuffer(nil))
+	cmd.SetErr(bytes.NewBuffer(nil))
+	cmd.SetArgs([]string{"--github-annotations", "--no-style", "--fail-severity", "error", specPath})
+
+	var err error
+	stdout, _ := captureOSStreams(t, func() {
+		err = cmd.Execute()
+	})
+
+	require.Error(t, err)
+	var resolving []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.Contains(line, "title=resolving-references,") {
+			resolving = append(resolving, line)
+		}
+	}
+	require.NotEmpty(t, resolving, stdout)
+	for _, line := range resolving {
+		assert.True(t, strings.HasPrefix(line, "::error "), line)
+	}
 }
 
 func TestGetLintCommand_GitHubAnnotations_SingleFileLoadErrorEmitsAnnotation(t *testing.T) {

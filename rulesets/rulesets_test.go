@@ -21,8 +21,8 @@ import (
 	"time"
 )
 
-var totalRules = 69
-var totalRecommendedRules = 55
+var totalRules = 72
+var totalRecommendedRules = 58
 var totalOwaspRules = 26
 
 type blockingRulesetTransport struct {
@@ -647,7 +647,7 @@ rules:
 	rs, err := CreateRuleSetFromData([]byte(yamlA))
 	assert.NoError(t, err)
 	override := def.GenerateRuleSetFromSuppliedRuleSet(rs)
-	assert.Len(t, override.Rules, 57)
+	assert.Len(t, override.Rules, totalRecommendedRules+2)
 	assert.Len(t, override.RuleDefinitions, 2)
 	assert.NotNil(t, rs.Rules["ding"])
 	assert.NotNil(t, rs.Rules["dong"])
@@ -1016,6 +1016,39 @@ rules:
 	assert.NotNil(t, repl.Rules["owasp-integer-format"], "owasp-integer-format rule should be available")
 	assert.Nil(t, repl.Rules["owasp-no-numeric-ids"], "other OWASP rules should be disabled")
 	assert.Greater(t, len(repl.Rules), 1, "should have OpenAPI rules plus the one OWASP rule")
+}
+
+func TestRuleSetsModel_GenerateRuleSetFromConfig_OffSeverityShorthandEnablesRule(t *testing.T) {
+	// a severity string enables a built-in rule that extends turned off, like `true` does,
+	// and runs it at that severity (https://github.com/daveshanley/vacuum/issues/1033).
+	yaml := `extends:
+  - [spectral:oas, off]
+  - [vacuum:owasp, off]
+rules:
+  operation-operationId: warn
+  owasp-integer-format: info
+  operation-tags: "off"
+  no-such-rule: error`
+
+	def := BuildDefaultRuleSets()
+	builtInSeverity := def.GenerateOpenAPIDefaultRuleSet().Rules[OperationOperationId].Severity
+	rs, err := CreateRuleSetFromData([]byte(yaml))
+	assert.NoError(t, err)
+
+	repl := def.GenerateRuleSetFromSuppliedRuleSet(rs)
+
+	assert.Len(t, repl.Rules, 2)
+	if assert.NotNil(t, repl.Rules[OperationOperationId]) {
+		assert.Equal(t, model.SeverityWarn, repl.Rules[OperationOperationId].Severity)
+	}
+	if assert.NotNil(t, repl.Rules["owasp-integer-format"]) {
+		assert.Equal(t, model.SeverityInfo, repl.Rules["owasp-integer-format"].Severity)
+	}
+	assert.Nil(t, repl.Rules["operation-tags"])
+	assert.Nil(t, repl.Rules["no-such-rule"])
+
+	// the built-in rule itself keeps its severity.
+	assert.Equal(t, builtInSeverity, def.GenerateOpenAPIDefaultRuleSet().Rules[OperationOperationId].Severity)
 }
 
 func TestRuleSetsModel_GenerateRuleSetFromConfig_ExtendsSeverityShorthandPreservesInheritedCustomRule(t *testing.T) {

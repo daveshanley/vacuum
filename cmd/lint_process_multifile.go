@@ -20,7 +20,10 @@ import (
 
 // FileProcessingResult contains the results of processing a single file
 type FileProcessingResult struct {
+	RepairSummary  string
 	Results        []*model.RuleFunctionResult
+	FixedResults   []model.RuleFunctionResult
+	RepairedSpec   []byte
 	Errors         int
 	Warnings       int
 	Informs        int
@@ -36,6 +39,10 @@ type FileProcessingResult struct {
 func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 
 	flags := ReadLintFlags(cmd)
+	if err := validateRepairFlags(flags.FixFlag, flags.DryRun, flags.FixPolicy); err != nil {
+		return err
+	}
+
 	if flags.FixFlag && flags.FixFileFlag != "" && len(filesToLint) > 1 {
 		return fmt.Errorf("--fix-file requires a single input file")
 	}
@@ -112,6 +119,9 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 				case prog := <-progressChan:
 					currentProgress = prog
 				case <-ticker.C:
+					if !repairConsoleMu.TryLock() {
+						continue
+					}
 					// animate spinner
 					spinner := spinners[spinnerIndex%len(spinners)]
 					spinnerIndex++
@@ -138,6 +148,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 							bar,
 							color.ASCIIGrey, color.ASCIIItalic, currentFileName, color.ASCIIReset)
 					}
+					repairConsoleMu.Unlock()
 				}
 			}
 		}()
@@ -180,6 +191,9 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 			fileResults[i] = fileResult{
 				fileName:       fileName,
 				results:        result.Results,
+				repairSummary:  result.RepairSummary,
+				fixedResults:   result.FixedResults,
+				repairedSpec:   result.RepairedSpec,
 				errors:         result.Errors,
 				warnings:       result.Warnings,
 				informs:        result.Informs,
@@ -279,6 +293,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 			}
 
 			resultSet := model.NewRuleResultSetPointer(fr.results)
+			resultSet.AddFixedResults(fr.fixedResults)
 			score := statistics.CalculateQualityScore(resultSet)
 
 			// Create minimal stats for pipeline output
@@ -292,6 +307,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 			// Add file header for multi-file pipeline output
 			fmt.Printf("# 📄 `%s`\n\n", fr.fileName)
 
+			fmt.Print(fr.repairSummary)
 			RenderMarkdownSummary(RenderSummaryOptions{
 				RuleResultSet:  resultSet,
 				RuleCategories: model.RuleCategoriesOrdered,
@@ -308,17 +324,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 		}
 	} else if !flags.GitHubAnnotations {
 		// Normal console output mode
-		// get terminal width and calculate table width
-		termWidth := getTerminalWidth()
-		widths := calculateColumnWidths(termWidth)
-
-		// calculate actual table width (matching the summary table)
-		// for full width: rule (40) + violation (12) + impact (50) + separators (4 spaces) + leading space (1) = 107
-		tableWidth := widths.rule + widths.violation + widths.impact + 4 + 1
-		if termWidth < 100 {
-			// for smaller terminals, adjust table width accordingly
-			tableWidth = termWidth - 13 // leave some margin
-		}
+		tableWidth := fileHeaderWidth(getTerminalWidth())
 
 		for _, fr := range fileResults {
 			// File headers are chrome - only show when not silent
@@ -348,10 +354,14 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 				if fr.pathsTruncated {
 					renderResultPathsTruncatedWarning(flags, fr.fileName)
 				}
+				fmt.Print(fr.repairSummary)
 				// Details are results - show when -d flag is set (independent of silent)
 				if flags.DetailsFlag && len(fr.results) > 0 {
 					// get spec data for snippets
-					specBytes, _ := os.ReadFile(fr.fileName)
+					specBytes := fr.repairedSpec
+					if len(specBytes) == 0 {
+						specBytes, _ = os.ReadFile(fr.fileName)
+					}
 					specStringData := strings.Split(string(specBytes), "\n")
 					renderFixedDetails(RenderDetailsOptions{
 						Results:     fr.results,
@@ -370,6 +380,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 
 				// Summary is chrome - renderFixedSummary handles silent flag internally
 				resultSet := model.NewRuleResultSetPointer(fr.results)
+				resultSet.AddFixedResults(fr.fixedResults)
 				renderFixedSummary(RenderSummaryOptions{
 					RuleResultSet:  resultSet,
 					RuleCategories: model.RuleCategoriesOrdered,

@@ -87,6 +87,9 @@ const (
 	Oas2OneOf                            = "oas2-oneOf"
 	Oas2Schema                           = "oas2-schema"
 	Oas3Schema                           = "oas3-schema"
+	Oas30ServerVariableDefault           = "oas3-server-variable-default"
+	Oas3DocumentRelationships            = "oas3-document-relationships"
+	Oas3OperationRefReference            = "oas3-operation-ref-reference"
 	OasSchemaCheck                       = "oas-schema-check"
 	RequiredFieldsDefinedRule            = "required-fields-defined"
 	AllOfConflictsRule                   = "allof-conflicts"
@@ -233,6 +236,13 @@ type RuleSets interface {
 
 // RuleSet represents a collection of Rule definitions.
 type RuleSet struct {
+	openLint            *openLintDefinition
+	openLintParents     []*RuleSet
+	openLintParentModes []string
+	openLintRules       map[string]openLintRule
+
+	// Contract selects loading and execution semantics.
+	Contract model.Contract `json:"-" yaml:"-"`
 	// Executable holds immutable JavaScript code. Each execution opens a fresh runtime.
 	Executable *jsruleset.Prepared `json:"-" yaml:"-"`
 	// FormatMatches contains callable format results for one execution only.
@@ -399,9 +409,13 @@ func (rsm ruleSetsModel) GenerateRuleSetFromSuppliedRuleSet(ruleset *RuleSet) *R
 
 func (rsm ruleSetsModel) GenerateRuleSetFromSuppliedRuleSetWithHTTPClient(ruleset *RuleSet, httpClient *http.Client) *RuleSet {
 
+	if ruleset.Contract == model.OpenLintV1Draft {
+		return rsm.generateOpenLintRuleSet(ruleset, httpClient)
+	}
 	extends := ruleset.GetExtendsValue()
 
 	rs := &RuleSet{
+		Contract:         ruleset.Contract,
 		DocumentationURI: ruleset.DocumentationURI,
 		Formats:          ruleset.Formats,
 		Extends:          ruleset.Extends,
@@ -567,11 +581,15 @@ func (rsm ruleSetsModel) GenerateRuleSetFromSuppliedRuleSetWithHTTPClient(rulese
 
 			// let's check to see if this rule exists
 			if rs.Rules[k] == nil {
+				// a severity enables a built-in rule that extends turned off, like `true` does.
+				if builtIn := rsm.findBuiltInRule(k, extends); builtIn != nil && isSeverityRuleDefinition(evalStr) {
+					rs.Rules[k] = builtIn
+				} else {
+					rsm.logger.Warn("Rule does not exist, ignoring it", "rule", k)
 
-				rsm.logger.Warn("Rule does not exist, ignoring it", "rule", k)
-
-				// we don't know anything about this rule, so skip it.
-				continue
+					// we don't know anything about this rule, so skip it.
+					continue
+				}
 			}
 
 			switch evalStr {
@@ -592,32 +610,12 @@ func (rsm ruleSetsModel) GenerateRuleSetFromSuppliedRuleSetWithHTTPClient(rulese
 				if rs.Rules[k] != nil {
 					continue
 				}
-				// First check if it's in the OpenAPI ruleset
-				if rsm.openAPIRuleSet.Rules[k] != nil {
-					rs.Rules[k] = rsm.openAPIRuleSet.Rules[k]
-				} else if rsm.jsonSchemaSet.Rules[k] != nil {
-					rs.Rules[k] = rsm.jsonSchemaSet.Rules[k]
-				} else if rsm.asyncAPISet.Rules[k] != nil {
-					rs.Rules[k] = rsm.asyncAPISet.Rules[k]
-				} else if rsm.arazzoSet.Rules[k] != nil {
-					rs.Rules[k] = rsm.arazzoSet.Rules[k]
-				} else {
-					// Check if it's an OWASP rule when vacuum:all or vacuum:owasp is used
-					if extends[VacuumAllRulesets] == VacuumOff || extends[VacuumAllRulesets] == VacuumAll || extends[VacuumAllRulesets] == VacuumAllRulesets ||
-						extends[VacuumOwasp] == VacuumOff || extends[VacuumOwasp] == VacuumAll || extends[VacuumOwasp] == VacuumRecommended ||
-						extends[SpectralOwasp] == VacuumOff || extends[SpectralOwasp] == VacuumAll || extends[SpectralOwasp] == VacuumRecommended {
-						allOWASPRules := GetAllOWASPRules()
-						if allOWASPRules[k] != nil {
-							rs.Rules[k] = allOWASPRules[k]
-						} else {
-							rsm.logger.Warn("Rule does not exist, ignoring it", "rule", k)
-							continue
-						}
-					} else {
-						rsm.logger.Warn("Rule does not exist, ignoring it", "rule", k)
-						continue
-					}
+				builtIn := rsm.findBuiltInRule(k, extends)
+				if builtIn == nil {
+					rsm.logger.Warn("Rule does not exist, ignoring it", "rule", k)
+					continue
 				}
+				rs.Rules[k] = builtIn
 			} else {
 				delete(rs.Rules, k) // remove it completely
 			}
@@ -762,6 +760,9 @@ func GetAllBuiltInRules() map[string]*model.Rule {
 	rules[OperationErrorResponse] = GetOperationErrorResponseRule()
 	rules[Oas2Schema] = GetOAS2SchemaRule()
 	rules[Oas3Schema] = GetOAS3SchemaRule()
+	rules[Oas30ServerVariableDefault] = GetOAS30ServerVariableDefaultRule()
+	rules[Oas3DocumentRelationships] = GetOAS3DocumentRelationshipsRule()
+	rules[Oas3OperationRefReference] = GetOAS3OperationRefReferenceRule()
 	rules[Oas3ValidSchemaExample] = GetOAS3ExamplesRule()
 	rules[Oas3ExampleMissingCheck] = GetOAS3ExamplesMissingRule()
 	rules[Oas3ExampleExternalCheck] = GetOAS3ExamplesExternalCheck()
@@ -881,6 +882,29 @@ func cloneRuleDefinition(value interface{}) interface{} {
 	}
 }
 
+// findBuiltInRule looks up a built-in rule by name, so a rule set can enable it after extends
+// turned it off. OWASP rules are only found when an OWASP or vacuum:all ruleset is extended.
+func (rsm ruleSetsModel) findBuiltInRule(name string, extends map[string]string) *model.Rule {
+	if r := rsm.openAPIRuleSet.Rules[name]; r != nil {
+		return r
+	}
+	if r := rsm.jsonSchemaSet.Rules[name]; r != nil {
+		return r
+	}
+	if r := rsm.asyncAPISet.Rules[name]; r != nil {
+		return r
+	}
+	if r := rsm.arazzoSet.Rules[name]; r != nil {
+		return r
+	}
+	if extends[VacuumAllRulesets] == VacuumOff || extends[VacuumAllRulesets] == VacuumAll || extends[VacuumAllRulesets] == VacuumAllRulesets ||
+		extends[VacuumOwasp] == VacuumOff || extends[VacuumOwasp] == VacuumAll || extends[VacuumOwasp] == VacuumRecommended ||
+		extends[SpectralOwasp] == VacuumOff || extends[SpectralOwasp] == VacuumAll || extends[SpectralOwasp] == VacuumRecommended {
+		return GetAllOWASPRules()[name]
+	}
+	return nil
+}
+
 func applySeverityOverrideToRuleDefinition(value interface{}, severity string) interface{} {
 	definition := cloneRuleDefinition(value)
 	switch typed := definition.(type) {
@@ -959,6 +983,14 @@ func (rs *RuleSet) GetExtendsValue() map[string]string {
 
 // CreateRuleSetUsingJSON will create a new RuleSet instance from a JSON byte array
 func CreateRuleSetUsingJSON(jsonData []byte) (*RuleSet, error) {
+	return CreateRuleSetUsingJSONWithContract(jsonData, model.NativeContract)
+}
+
+// CreateRuleSetUsingJSONWithContract creates a ruleset for the selected lint contract.
+func CreateRuleSetUsingJSONWithContract(jsonData []byte, contract model.Contract) (*RuleSet, error) {
+	if contract == model.OpenLintV1Draft {
+		return createOpenLintRuleSet(jsonData)
+	}
 	jsonString := string(jsonData)
 	if !utils.IsJSON(jsonString) {
 		return nil, errors.New("data is not JSON")
@@ -1077,6 +1109,16 @@ func FilterRulesForTurbo(rs *RuleSet) int {
 
 // CreateRuleSetFromData will create a new RuleSet instance from either a JSON or YAML input
 func CreateRuleSetFromData(data []byte) (*RuleSet, error) {
+	return CreateRuleSetFromDataWithContract(data, model.NativeContract)
+}
+
+// CreateRuleSetFromDataWithContract parses YAML or JSON for the selected lint contract.
+func CreateRuleSetFromDataWithContract(data []byte, contract model.Contract) (*RuleSet, error) {
+	if contract == model.OpenLintV1Draft {
+		if err := validateOpenLintDocument(data); err != nil {
+			return nil, err
+		}
+	}
 	d := data
 	if !utils.IsJSON(string(d)) {
 		j, err := utils.ConvertYAMLtoJSON(data)
@@ -1085,5 +1127,5 @@ func CreateRuleSetFromData(data []byte) (*RuleSet, error) {
 		}
 		d = j
 	}
-	return CreateRuleSetUsingJSON(d)
+	return CreateRuleSetUsingJSONWithContract(d, contract)
 }
