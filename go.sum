@@ -143,8 +143,8 @@ github.com/muesli/termenv v0.16.0 h1:S5AlUN9dENB57rsbnkPyfdGuWIlkmzJjbFf0Tf5FWUc
 github.com/muesli/termenv v0.16.0/go.mod h1:ZRfOIKPFDYQoDFF4Olj7/QJbW60Ol/kL1pU3VfY/Cnk=
 github.com/ncruces/go-strftime v1.1.0 h1:vtPmPWMkb539RGV9WpWT9EwJGvrOCKvMNI4obWL47Hk=
 github.com/ncruces/go-strftime v1.1.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
-github.com/pb33f/doctor v0.0.90 h1:Ohjht1XKA7hbsdiUUueklz0fHVf4dZ38mvsf5Hdvwek=
-github.com/pb33f/doctor v0.0.90/go.mod h1:FhRAQXbGcVy4gzkJzhXwnNYGcUAkV0NKeUb9+PYnkOg=
+github.com/pb33f/doctor v0.0.91 h1:SDNpMvF7oWzdHLTU/LWh1VMwSEILvsoW3SL+5wAqd0I=
+github.com/pb33f/doctor v0.0.91/go.mod h1:FhRAQXbGcVy4gzkJzhXwnNYGcUAkV0NKeUb9+PYnkOg=
 github.com/pb33f/go-yaml v0.2.0 h1:t9fYMVk2BGlBIu6L07gryB+gOWt8rjEJO7e/jdBSqCo=
 github.com/pb33f/go-yaml v0.2.0/go.mod h1:QvWdkHP5VjFYAeHMQUkaPQqREaQnBNOXmWzAjNrnSdo=
 github.com/pb33f/jsonpath v0.8.5 h1:wsbwJbz6MPUTy5fAtiIlOyQb3oblaa5M7qjtdz6orPw=
@@ -153,10 +153,10 @@ github.com/pb33f/jsonschema/v6 v6.1.0 h1:Cwuv6z1AAIXKbTmWWkDvtWfuTX22oW1jOIoY3v/
 github.com/pb33f/jsonschema/v6 v6.1.0/go.mod h1:cYPShw+w1Jrs0YgpE2rk1FLdIAsKfWcotv/54G6ddFo=
 github.com/pb33f/libasyncapi v0.0.7 h1:0CTUZwjQm4Fya6Znb7q/1kBWvp/92v5CaB9T55zJMiA=
 github.com/pb33f/libasyncapi v0.0.7/go.mod h1:OcM42Lo3J4F9Tz55RZIOxcAubOv1BGRg9gy8Sp36skk=
-github.com/pb33f/libopenapi v0.45.4 h1:/b762tD/nzeEiM5S2puadrcM5nR/mhYhlEn/QpExiZI=
-github.com/pb33f/libopenapi v0.45.4/go.mod h1:qc4yBbHIBbkKuPdxBCe10I1jUoTJ+/KY8jzyZZljhlk=
-github.com/pb33f/libopenapi-validator v0.17.0 h1:9VgOEk1wZO9M76zKVJ0XF4MUZqyQxxh7gQgnB8HwcfQ=
-github.com/pb33f/libopenapi-validator v0.17.0/go.mod h1:EJczn2g0kTnQZdDcw2eVJTwyEEKhQtU3QiTL4n+So7I=
+github.com/pb33f/libopenapi v0.45.5 h1:gfmf1tyfVW1EpKpldHlfBFP2f+fgNS163GuHdIKGJfc=
+github.com/pb33f/libopenapi v0.45.5/go.mod h1:qc4yBbHIBbkKuPdxBCe10I1jUoTJ+/KY8jzyZZljhlk=
+github.com/pb33f/libopenapi-validator v0.17.1 h1:ad7spGxAFlXaYmW+ox/DwEeqRidhhTI9YmPrXC2CUDM=
+github.com/pb33f/libopenapi-validator v0.17.1/go.mod h1:EJczn2g0kTnQZdDcw2eVJTwyEEKhQtU3QiTL4n+So7I=
 github.com/pb33f/ordered-map/v2 v2.3.2 h1:wDyaZ2Pv9QLh64X4utCeD5Zoi9nIv2aW3lwv172O5PQ=
 github.com/pb33f/ordered-map/v2 v2.3.2/go.mod h1:1OhFrXu3OYw3kM+FXF+Ug3ugmmZ9LE8z0JfQMLvtV0w=
 github.com/pb33f/testify v0.1.1 h1:mnHe7uxKt8dyNYEGUspow72VjD264DB5rOJq4bz5tJw=
