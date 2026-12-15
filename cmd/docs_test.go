@@ -34,6 +34,27 @@ func TestDocsCommandKeepsLiveProgressFlags(t *testing.T) {
 	assert.Contains(t, includeSpec.Usage, "source OpenAPI or AsyncAPI contract")
 }
 
+func TestDocsSiteConfig(t *testing.T) {
+	cmd := GetDocsCommand()
+	file := &ppconfig.File{Site: ppconfig.SiteConfig{
+		Mode: "docs", Theme: "simple", Nav: "guides/nav.yaml",
+		Layouts: "layouts", AppURL: "https://app.example.org",
+	}}
+	opts := &docsOptions{}
+	applyDocsConfigToOptions(cmd, opts, file)
+	cfg := buildDocsAggregateConfig("/apis", "/site", "hosted", opts, file)
+	assert.Equal(t, "docs", opts.mode)
+	assert.Equal(t, "simple", cfg.Theme)
+	assert.Equal(t, "guides/nav.yaml", cfg.NavPath)
+	assert.Equal(t, "layouts", cfg.SiteLayouts)
+	assert.Equal(t, "https://app.example.org", cfg.AppURL)
+
+	require.NoError(t, cmd.Flags().Set("site-theme", "pb33f"))
+	opts.siteTheme = "pb33f"
+	applyDocsConfigToOptions(cmd, opts, file)
+	assert.Equal(t, "pb33f", opts.siteTheme)
+}
+
 func TestApplyDocsConfigIncludesSpec(t *testing.T) {
 	cmd := GetDocsCommand()
 	opts := &docsOptions{}

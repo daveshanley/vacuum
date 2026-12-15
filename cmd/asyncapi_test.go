@@ -313,12 +313,12 @@ operations: {}
 	httpRoot := filepath.Join(serviceSpecsRoot, "generic-catalog-http-api")
 	eventRoot := filepath.Join(serviceSpecsRoot, "generic-catalog-published-events")
 	httpOverview := readDocsContractPage(t, filepath.Join(httpRoot, "index.html"))
-	assert.Equal(t, "API OVERVIEW", httpOverview.overviewLabel)
+	assert.Equal(t, "API overview", httpOverview.overviewLabel)
 	assert.Equal(t, "Generic Catalog HTTP API", httpOverview.serviceName)
 	assertDocsContractTree(t, httpOverview.groups, "http-api")
 
 	eventOverview := readDocsContractPage(t, filepath.Join(eventRoot, "index.html"))
-	assert.Equal(t, "EVENT OVERVIEW", eventOverview.overviewLabel)
+	assert.Equal(t, "Event overview", eventOverview.overviewLabel)
 	assert.Equal(t, "Generic Catalog HTTP API", eventOverview.serviceName)
 	assertDocsContractTree(t, eventOverview.groups, "published-events")
 
