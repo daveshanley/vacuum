@@ -1435,7 +1435,12 @@ func ApplyRulesToRuleSetWithOptions(execution *RuleSetExecution, executionOption
 	if indexResolved != nil {
 		for _, er := range indexResolved.GetReferenceIndexErrors() {
 			var idxError *index.IndexingError
-			errors.As(er, &idxError)
+			if !errors.As(er, &idxError) || idxError == nil {
+				// Resolving errors (circular references among them) are reported from
+				// resolvingErrors above; only indexing errors carry the node and key node
+				// this loop builds a result from.
+				continue
+			}
 			if opts.Contract == model.OpenLintV1Draft && idxError.Node != nil && referenceDiagnostics[[2]int{idxError.Node.Line, idxError.Node.Column}] {
 				continue
 			}
