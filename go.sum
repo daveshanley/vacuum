@@ -141,8 +141,8 @@ github.com/muesli/termenv v0.16.0 h1:S5AlUN9dENB57rsbnkPyfdGuWIlkmzJjbFf0Tf5FWUc
 github.com/muesli/termenv v0.16.0/go.mod h1:ZRfOIKPFDYQoDFF4Olj7/QJbW60Ol/kL1pU3VfY/Cnk=
 github.com/ncruces/go-strftime v1.1.0 h1:vtPmPWMkb539RGV9WpWT9EwJGvrOCKvMNI4obWL47Hk=
 github.com/ncruces/go-strftime v1.1.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
-github.com/pb33f/doctor v0.0.92-0.20261216134451-a03b4a4037eb h1:OVV5OlllavZtTQ6jTlly3SkuwGbEHWUCOucFeblZLx0=
-github.com/pb33f/doctor v0.0.92-0.20261216134451-a03b4a4037eb/go.mod h1:thJ5JLM+L2XIwjNrkqKCiDECm3IzX5h1tyOcgI7778A=
+github.com/pb33f/doctor v0.0.92-0.20261216203601-2dc946f9bd79 h1:rjyX/MgOgJkvpDP6CYK9ldCHPfQ2xb1HWpnsyd7a6X4=
+github.com/pb33f/doctor v0.0.92-0.20261216203601-2dc946f9bd79/go.mod h1:thJ5JLM+L2XIwjNrkqKCiDECm3IzX5h1tyOcgI7778A=
 github.com/pb33f/go-yaml v0.2.0 h1:t9fYMVk2BGlBIu6L07gryB+gOWt8rjEJO7e/jdBSqCo=
 github.com/pb33f/go-yaml v0.2.0/go.mod h1:QvWdkHP5VjFYAeHMQUkaPQqREaQnBNOXmWzAjNrnSdo=
 github.com/pb33f/jsonpath v0.8.5 h1:wsbwJbz6MPUTy5fAtiIlOyQb3oblaa5M7qjtdz6orPw=
