@@ -82,6 +82,7 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().BoolVarP(&opts.noLogo, "no-logo", "b", false, "Disable the vacuum banner")
 	cmd.Flags().BoolVar(&opts.noFooter, "no-footer", false, "Disable the generated HTML footer")
 	cmd.Flags().BoolVar(&opts.disableExport, "disable-export", false, "Disable local preview archive export controls")
+	cmd.Flags().BoolVar(&opts.tryIt, "try-it", false, "Enable live requests on hosted OpenAPI operation pages")
 	cmd.Flags().BoolVar(&opts.includeSpec, "include-spec", false, "Render and expose the source OpenAPI or AsyncAPI contract with linked source locations")
 	cmd.Flags().BoolVar(&opts.noHTML, "no-html", false, "Skip HTML output")
 	cmd.Flags().BoolVar(&opts.noLLM, "no-llm", false, "Skip LLM output")
