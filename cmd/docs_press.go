@@ -118,6 +118,8 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 		DeveloperMode:                      diagnostics != nil && diagnostics.enabled,
 		ArchiveExportURL:                   docsArchiveExportURLForServe(opts),
 		IncludeSpec:                        opts.includeSpec,
+		EnableContentPages:                 pressSource.localSpec,
+		GuidesFromDocsOnly:                 true,
 		LintResults:                        lintResults,
 		Footer:                             buildDocsFooterConfig(opts),
 		Theme:                              opts.siteTheme,
@@ -138,16 +140,17 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 	var htmlStats *press.PressStatistics
 	var llmStats *press.PressStatistics
 	var site *ppmodel.Site
-	if !opts.noHTML {
-		htmlStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintHTML)
-		if err != nil {
-			return fmt.Errorf("html render failed: %w", err)
-		}
-	}
+	// Standalone HTML links to a guide's Markdown only if the file exists.
 	if !opts.noLLM {
 		llmStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintLLM)
 		if err != nil {
 			return fmt.Errorf("llm render failed: %w", err)
+		}
+	}
+	if !opts.noHTML {
+		htmlStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintHTML)
+		if err != nil {
+			return fmt.Errorf("html render failed: %w", err)
 		}
 	}
 	if !opts.noJSON {
@@ -377,11 +380,16 @@ func serveDocsSingle(source *docsSource, opts *docsOptions, site *ppmodel.Site, 
 	}
 	if !opts.disableExport {
 		archiveDirs, err := ppserve.RenderArchiveVariants(ppserve.ArchiveRenderOptions{
+			Theme:                              opts.siteTheme,
+			SiteLayouts:                        opts.siteLayouts,
+			AppURL:                             opts.siteAppURL,
 			Title:                              opts.title,
 			BasePath:                           source.basePath,
 			SpecPath:                           source.specPath,
 			SpecURL:                            source.specURL,
 			SpecBytes:                          source.specBytes,
+			EnableContentPages:                 source.localSpec,
+			GuidesFromDocsOnly:                 true,
 			IncludeSpec:                        opts.includeSpec,
 			LintResults:                        lintResults,
 			Footer:                             buildDocsFooterConfig(opts),
@@ -474,7 +482,7 @@ func countDocsCatalogSpecs(catalog *ppmodel.CatalogSite) int {
 }
 
 // applyDocsBuildTarget carries what detection decided into the aggregate
-// config: the site kind, and for a spec file with a docs folder, the one spec.
+// config: the site kind and, for a file in docs mode, the one spec to build.
 func applyDocsBuildTarget(cfg *press.AggregatePrintingPressConfig, target press.BuildTarget) {
 	if cfg == nil {
 		return
@@ -507,6 +515,7 @@ func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsO
 		LLMMaxAggregateFileBytes:           opts.llmMaxAggregateFileBytes,
 		LLMGenerateMonoliths:               opts.llmGenerateMonoliths,
 		DisableSkippedRendering:            opts.disableSkippedRendering,
+		GuidesFromDocsOnly:                 true,
 		IncludeSpec:                        opts.includeSpec,
 		Footer:                             buildDocsFooterConfig(opts),
 		Theme:                              opts.siteTheme,

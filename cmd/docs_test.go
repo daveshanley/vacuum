@@ -6,6 +6,7 @@
 package cmd
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -49,6 +50,7 @@ func TestDocsSiteConfig(t *testing.T) {
 	assert.Equal(t, "guides/nav.yaml", cfg.NavPath)
 	assert.Equal(t, "layouts", cfg.SiteLayouts)
 	assert.True(t, cfg.TryIt)
+	assert.True(t, cfg.GuidesFromDocsOnly)
 	assert.Equal(t, "https://app.example.org", cfg.AppURL)
 
 	require.NoError(t, cmd.Flags().Set("try-it", "false"))
@@ -138,10 +140,15 @@ func TestDetectDocsBuildTarget(t *testing.T) {
 	assert.False(t, target.Directory)
 	assert.Equal(t, specPath, path)
 
-	// A docs folder beside the spec makes it a docs site with that one spec.
+	// Adding a guide must not move the operation URLs of a single-spec build.
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "docs"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "docs", "guide.md"), []byte("# Guide\n"), 0o644))
 	target, path, err = detectDocsBuildTarget(specPath, "")
+	require.NoError(t, err)
+	assert.False(t, target.Directory)
+	assert.Equal(t, specPath, path)
+
+	target, path, err = detectDocsBuildTarget(specPath, "docs")
 	require.NoError(t, err)
 	assert.True(t, target.Directory)
 	assert.Equal(t, dir, path)
@@ -293,6 +300,37 @@ func TestRunDocsSingleGeneratesHTMLAndDiagnostics(t *testing.T) {
 	assert.FileExists(t, filepath.Join(outOff, "index.html"))
 	assert.FileExists(t, filepath.Join(outOff, "spec", filepath.Base(specPath)))
 	assert.NoFileExists(t, filepath.Join(outOff, "diagnostics.html"))
+}
+
+func TestRunDocsSingleLinksGuideMarkdownOnFirstBuild(t *testing.T) {
+	root := t.TempDir()
+	spec := []byte(docsDiagnosticsSpec("Notes"))
+	specPath := filepath.Join(root, "openapi.yaml")
+	require.NoError(t, os.WriteFile(specPath, spec, 0o644))
+	source, err := loadDocsSource(specPath, &docsOptions{}, nil)
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(root, "docs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "docs", "setup.md"), []byte("# Setup\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "notes.md"), []byte("# Unrelated notes\n"), 0o644))
+
+	for _, htmlOnly := range []bool{false, true} {
+		out := t.TempDir()
+		term := newDocsTerminal(io.Discard, io.Discard, false)
+		opts := &docsOptions{outputDir: out, noLLM: htmlOnly, noJSON: true, noLogo: true, publish: true}
+		err := runDocsSingle(source, opts, nil, term)
+		term.finish(err)
+		require.NoError(t, err)
+		assert.NoFileExists(t, filepath.Join(out, "notes.html"))
+		assert.NoFileExists(t, filepath.Join(out, "notes.md"))
+		guide, err := os.ReadFile(filepath.Join(out, "setup.html"))
+		require.NoError(t, err)
+		assert.Equal(t, !htmlOnly, bytes.Contains(guide, []byte(`href="setup.md"`)), "first build, HTML only = %t", htmlOnly)
+		if htmlOnly {
+			assert.NoFileExists(t, filepath.Join(out, "setup.md"))
+		} else {
+			assert.FileExists(t, filepath.Join(out, "setup.md"))
+		}
+	}
 }
 
 func TestPrepareDocsPressSourceBundlesExplodedSpecBeforeDoctor(t *testing.T) {
