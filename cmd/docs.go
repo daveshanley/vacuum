@@ -17,10 +17,12 @@ import (
 	"github.com/daveshanley/vacuum/utils"
 	press "github.com/pb33f/doctor/printingpress"
 	ppconfig "github.com/pb33f/doctor/printingpress/config"
+	pptheme "github.com/pb33f/doctor/printingpress/theme"
 	"github.com/spf13/cobra"
 )
 
 type docsSource struct {
+	localSpec bool
 	specBytes []byte
 	basePath  string
 	specPath  string
@@ -37,6 +39,10 @@ func GetDocsCommand() *cobra.Command {
 		Use:   "docs <api-file-url-or-directory>",
 		Short: "Ship world-class, fast, modern and agent-ready OpenAPI and AsyncAPI docs with the printing press",
 		Long: `Generate portable OpenAPI and AsyncAPI documentation for humans and agents with the printing press.
+
+Put Markdown guides under docs/ next to the local specification or at the
+catalog root. Markdown outside these folders is excluded. Use --mode docs
+for a full site with the API under services/.
 
 The source API contract is not shipped in generated output by default. Use
 --include-spec to render and expose it with linked source locations.`,
@@ -65,8 +71,8 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().StringVar(&opts.baseURL, "base-url", "", "Base URL to use in generated HTML")
 	cmd.Flags().StringVar(&opts.basePath, "base-path", "", "Base path for resolving local file references")
 	cmd.Flags().StringVar(&opts.buildMode, "build-mode", "", "Aggregate build mode: full, fast, or watch")
-	cmd.Flags().StringVar(&opts.mode, "mode", "", "What to build: api, catalog, or docs (default: decide from the input)")
-	cmd.Flags().StringVar(&opts.siteTheme, "site-theme", "", "Site theme: a built-in theme (pb33f, simple) or a theme folder")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "What to build: api, catalog, or docs (a single file keeps API URLs unless you select docs)")
+	cmd.Flags().StringVar(&opts.siteTheme, "site-theme", "", "Site theme: a built-in theme ("+strings.Join(pptheme.BuiltinNames(), ", ")+") or a theme folder")
 	cmd.Flags().IntVar(&opts.maxPools, "max-pools", 0, "Aggregate max concurrent render pools")
 	cmd.Flags().IntVar(&opts.workersPerPool, "workers-per-pool", 0, "Aggregate core budget per render pool")
 	cmd.Flags().IntVar(&opts.maxPatternRepeatBudget, "max-pattern-repeat-budget", 0, "Maximum regex repeat budget for generated mock strings")
@@ -271,6 +277,7 @@ func loadDocsSource(input string, opts *docsOptions, httpClient *http.Client) (*
 		return nil, err
 	}
 	return &docsSource{
+		localSpec: !reportOrSpec.IsReport,
 		specBytes: reportOrSpec.SpecBytes,
 		basePath:  normalizedBasePath,
 		specPath:  input,
