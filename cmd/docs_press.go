@@ -84,7 +84,7 @@ func buildDocsOutputStageCount(opts *docsOptions, diagnostics bool) int {
 	})
 }
 
-func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+func runDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
 	buildStart := time.Now()
 	renderer := term.activityRenderer(buildDocsOutputStageCount(opts, diagnostics != nil && diagnostics.enabled))
 	defer renderer.Close()
@@ -187,7 +187,7 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 	renderer.Close()
 	terminal.PrintSummary(term.stdout, term.palette, site, htmlStats, llmStats, time.Since(buildStart), fileCount, totalBytes)
 	if opts.serve {
-		return serveDocsSingle(source, opts, site, lintResults)
+		return serveDocsSingle(ctx, source, opts, site, lintResults)
 	}
 	return nil
 }
@@ -277,7 +277,7 @@ func docsAllowRemoteReferences(flags *LintFlags) bool {
 	return flags.RemoteFlag
 }
 
-func runDocsAggregate(target press.BuildTarget, opts *docsOptions, fileConfig *ppconfig.File, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+func runDocsAggregate(ctx context.Context, target press.BuildTarget, opts *docsOptions, fileConfig *ppconfig.File, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
 	scanRoot := target.Root
 	buildStart := time.Now()
 	scanStages := 1
@@ -351,7 +351,7 @@ func runDocsAggregate(target press.BuildTarget, opts *docsOptions, fileConfig *p
 	poolRenderer.Close()
 	terminal.PrintAggregateSummary(term.stdout, term.palette, catalog, stats, nil, nil, time.Since(buildStart), fileCount, totalBytes)
 	if opts.serve {
-		return serveDocsDirectory(opts, catalog.OutputDir, catalog.BaseURL)
+		return serveDocsDirectory(ctx, opts, catalog.OutputDir, catalog.BaseURL)
 	}
 	return nil
 }
@@ -372,7 +372,7 @@ func docsArchiveExportURLForServe(opts *docsOptions) string {
 	return ppserve.ArchiveExportPathForBaseURL(opts.baseURL)
 }
 
-func serveDocsSingle(source *docsSource, opts *docsOptions, site *ppmodel.Site, lintResults []*doctorRuleResult) error {
+func serveDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, site *ppmodel.Site, lintResults []*doctorRuleResult) error {
 	serveOpts := ppserve.Config{
 		Dir:           site.OutputDir,
 		BaseURL:       site.BaseURL,
@@ -413,20 +413,20 @@ func serveDocsSingle(source *docsSource, opts *docsOptions, site *ppmodel.Site, 
 			serveOpts.DiagnosticsLLMArchiveDir = archiveDirs.DiagnosticsLLM
 		}
 	}
-	return serveDocsDirectoryWithConfig(opts, serveOpts)
+	return serveDocsDirectoryWithConfig(ctx, opts, serveOpts)
 }
 
-func serveDocsDirectory(opts *docsOptions, outputDir, baseURL string) error {
-	return serveDocsDirectoryWithConfig(opts, ppserve.Config{
+func serveDocsDirectory(ctx context.Context, opts *docsOptions, outputDir, baseURL string) error {
+	return serveDocsDirectoryWithConfig(ctx, opts, ppserve.Config{
 		Dir:           outputDir,
 		BaseURL:       baseURL,
 		DisableExport: opts.disableExport,
 	})
 }
 
-func serveDocsDirectoryWithConfig(opts *docsOptions, serveOpts ppserve.Config) error {
+func serveDocsDirectoryWithConfig(ctx context.Context, opts *docsOptions, serveOpts ppserve.Config) error {
 	fmt.Printf("serving http://127.0.0.1:%d from %s\n", opts.port, serveOpts.Dir)
-	return serveOpts.ListenAndServe(context.Background(), fmt.Sprintf(":%d", opts.port))
+	return serveOpts.ListenAndServe(ctx, fmt.Sprintf(":%d", opts.port))
 }
 
 func runDocsAggregateCatalogStage(renderer terminal.ActivityRenderer, ap *press.AggregatePrintingPress) (*ppmodel.CatalogSite, error) {
