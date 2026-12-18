@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -255,6 +256,29 @@ func TestDocsDiagnosticsLintCatalogConvertsResults(t *testing.T) {
 	}
 }
 
+func TestDocsServeStopsWithCommand(t *testing.T) {
+	spec := filepath.Join(t.TempDir(), "openapi.yaml")
+	require.NoError(t, os.WriteFile(spec, []byte(docsDiagnosticsSpec("Notes")), 0o644))
+	for _, mode := range []string{"api", "docs"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := GetDocsCommand()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"--mode", mode, "--output", t.TempDir(), "--no-diagnostics", "--serve", "--port", "0", spec})
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			done := make(chan error, 1)
+			go func() { done <- cmd.ExecuteContext(ctx) }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("docs preview ignored command cancellation")
+			}
+		})
+	}
+}
+
 func TestRunDocsSingleGeneratesHTMLAndDiagnostics(t *testing.T) {
 	root := t.TempDir()
 	specPath := filepath.Join(root, "openapi.yaml")
@@ -286,7 +310,7 @@ func TestRunDocsSingleGeneratesHTMLAndDiagnostics(t *testing.T) {
 	term := newDocsTerminal(io.Discard, io.Discard, false)
 	defer term.finish(nil)
 
-	require.NoError(t, runDocsSingle(source, &docsOptions{outputDir: outOn, noLLM: true, noJSON: true, noLogo: true}, withDiagnostics, term))
+	require.NoError(t, runDocsSingle(t.Context(), source, &docsOptions{outputDir: outOn, noLLM: true, noJSON: true, noLogo: true}, withDiagnostics, term))
 	assert.FileExists(t, filepath.Join(outOn, "index.html"))
 	assert.FileExists(t, filepath.Join(outOn, "static", "printing-press.css"))
 	assert.FileExists(t, filepath.Join(outOn, "diagnostics.html"))
@@ -296,7 +320,7 @@ func TestRunDocsSingleGeneratesHTMLAndDiagnostics(t *testing.T) {
 	withoutDiagnostics, err := newDocsDiagnosticsContext(flags, httpClientConfig, fetchConfig, false)
 	require.NoError(t, err)
 	outOff := filepath.Join(root, "out-off")
-	require.NoError(t, runDocsSingle(source, &docsOptions{outputDir: outOff, noLLM: true, noJSON: true, noLogo: true, includeSpec: true}, withoutDiagnostics, term))
+	require.NoError(t, runDocsSingle(t.Context(), source, &docsOptions{outputDir: outOff, noLLM: true, noJSON: true, noLogo: true, includeSpec: true}, withoutDiagnostics, term))
 	assert.FileExists(t, filepath.Join(outOff, "index.html"))
 	assert.FileExists(t, filepath.Join(outOff, "spec", filepath.Base(specPath)))
 	assert.NoFileExists(t, filepath.Join(outOff, "diagnostics.html"))
@@ -317,7 +341,7 @@ func TestRunDocsSingleLinksGuideMarkdownOnFirstBuild(t *testing.T) {
 		out := t.TempDir()
 		term := newDocsTerminal(io.Discard, io.Discard, false)
 		opts := &docsOptions{outputDir: out, noLLM: htmlOnly, noJSON: true, noLogo: true, publish: true}
-		err := runDocsSingle(source, opts, nil, term)
+		err := runDocsSingle(t.Context(), source, opts, nil, term)
 		term.finish(err)
 		require.NoError(t, err)
 		assert.NoFileExists(t, filepath.Join(out, "notes.html"))
@@ -357,7 +381,7 @@ func TestPrepareDocsPressSourceBundlesExplodedSpecBeforeDoctor(t *testing.T) {
 	term := newDocsTerminal(io.Discard, io.Discard, false)
 	defer term.finish(nil)
 
-	require.NoError(t, runDocsSingle(source, &docsOptions{outputDir: out, noLLM: true, noJSON: true, noLogo: true}, nil, term))
+	require.NoError(t, runDocsSingle(t.Context(), source, &docsOptions{outputDir: out, noLLM: true, noJSON: true, noLogo: true}, nil, term))
 	assert.FileExists(t, filepath.Join(out, "index.html"))
 }
 

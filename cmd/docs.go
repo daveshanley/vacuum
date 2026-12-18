@@ -147,7 +147,7 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 		if err != nil {
 			return err
 		}
-		return runDocsAggregate(target, opts, fileConfig, diagnostics, term)
+		return runDocsAggregate(cmd.Context(), target, opts, fileConfig, diagnostics, term)
 	}
 
 	source, err := loadDocsSource(inputPath, opts, httpClient)
@@ -162,7 +162,7 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 	if err != nil {
 		return err
 	}
-	return runDocsSingle(source, opts, diagnostics, term)
+	return runDocsSingle(cmd.Context(), source, opts, diagnostics, term)
 }
 
 func renderDocsBanner(opts *docsOptions) {
