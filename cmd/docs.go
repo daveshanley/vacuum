@@ -15,18 +15,14 @@ import (
 
 	"github.com/daveshanley/vacuum/tui"
 	"github.com/daveshanley/vacuum/utils"
+	press "github.com/pb33f/doctor/printingpress"
 	ppconfig "github.com/pb33f/doctor/printingpress/config"
+	pptheme "github.com/pb33f/doctor/printingpress/theme"
 	"github.com/spf13/cobra"
 )
 
-type docsInputMode int
-
-const (
-	docsInputSingle docsInputMode = iota
-	docsInputAggregate
-)
-
 type docsSource struct {
+	localSpec bool
 	specBytes []byte
 	basePath  string
 	specPath  string
@@ -43,6 +39,10 @@ func GetDocsCommand() *cobra.Command {
 		Use:   "docs <api-file-url-or-directory>",
 		Short: "Ship world-class, fast, modern and agent-ready OpenAPI and AsyncAPI docs with the printing press",
 		Long: `Generate portable OpenAPI and AsyncAPI documentation for humans and agents with the printing press.
+
+Put Markdown guides under docs/ next to the local specification or at the
+catalog root. Markdown outside these folders is excluded. Use --mode docs
+for a full site with the API under services/.
 
 The source API contract is not shipped in generated output by default. Use
 --include-spec to render and expose it with linked source locations.`,
@@ -71,6 +71,8 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().StringVar(&opts.baseURL, "base-url", "", "Base URL to use in generated HTML")
 	cmd.Flags().StringVar(&opts.basePath, "base-path", "", "Base path for resolving local file references")
 	cmd.Flags().StringVar(&opts.buildMode, "build-mode", "", "Aggregate build mode: full, fast, or watch")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "What to build: api, catalog, or docs (a single file keeps API URLs unless you select docs)")
+	cmd.Flags().StringVar(&opts.siteTheme, "site-theme", "", "Site theme: a built-in theme ("+strings.Join(pptheme.BuiltinNames(), ", ")+") or a theme folder")
 	cmd.Flags().IntVar(&opts.maxPools, "max-pools", 0, "Aggregate max concurrent render pools")
 	cmd.Flags().IntVar(&opts.workersPerPool, "workers-per-pool", 0, "Aggregate core budget per render pool")
 	cmd.Flags().IntVar(&opts.maxPatternRepeatBudget, "max-pattern-repeat-budget", 0, "Maximum regex repeat budget for generated mock strings")
@@ -86,6 +88,7 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().BoolVarP(&opts.noLogo, "no-logo", "b", false, "Disable the vacuum banner")
 	cmd.Flags().BoolVar(&opts.noFooter, "no-footer", false, "Disable the generated HTML footer")
 	cmd.Flags().BoolVar(&opts.disableExport, "disable-export", false, "Disable local preview archive export controls")
+	cmd.Flags().BoolVar(&opts.tryIt, "try-it", false, "Enable live requests on hosted OpenAPI operation pages")
 	cmd.Flags().BoolVar(&opts.includeSpec, "include-spec", false, "Render and expose the source OpenAPI or AsyncAPI contract with linked source locations")
 	cmd.Flags().BoolVar(&opts.noHTML, "no-html", false, "Skip HTML output")
 	cmd.Flags().BoolVar(&opts.noLLM, "no-llm", false, "Skip LLM output")
@@ -130,12 +133,12 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 		return err
 	}
 
-	mode, inputPath, err := detectDocsInputMode(resolvedInput)
+	target, inputPath, err := detectDocsBuildTarget(resolvedInput, opts.mode)
 	if err != nil {
 		return err
 	}
 
-	if mode == docsInputAggregate {
+	if target.Directory {
 		fetchConfig, err := GetFetchConfig(lintFlags)
 		if err != nil {
 			return err
@@ -144,7 +147,7 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 		if err != nil {
 			return err
 		}
-		return runDocsAggregate(inputPath, opts, fileConfig, diagnostics, term)
+		return runDocsAggregate(cmd.Context(), target, opts, fileConfig, diagnostics, term)
 	}
 
 	source, err := loadDocsSource(inputPath, opts, httpClient)
@@ -159,7 +162,7 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 	if err != nil {
 		return err
 	}
-	return runDocsSingle(source, opts, diagnostics, term)
+	return runDocsSingle(cmd.Context(), source, opts, diagnostics, term)
 }
 
 func renderDocsBanner(opts *docsOptions) {
@@ -207,22 +210,32 @@ func docsHTTPClient(flags *LintFlags) (*http.Client, utils.HTTPClientConfig, err
 	return httpClient, httpClientConfig, nil
 }
 
-func detectDocsInputMode(input string) (docsInputMode, string, error) {
+// detectDocsBuildTarget decides what vacuum docs builds, with the same rules
+// as ppress (printingpress.DetectBuildTarget). For a single-spec build it also
+// returns the local input as an absolute path, and reports a missing file.
+func detectDocsBuildTarget(input, modeValue string) (press.BuildTarget, string, error) {
+	mode, err := press.ParseBuildMode(modeValue)
+	if err != nil {
+		return press.BuildTarget{}, input, err
+	}
+	target, err := press.DetectBuildTarget(input, mode)
+	if err != nil {
+		return press.BuildTarget{}, input, err
+	}
+	if target.Directory {
+		return target, target.Root, nil
+	}
 	if isDocsRemoteInput(input) {
-		return docsInputSingle, input, nil
+		return target, input, nil
 	}
 	absPath, err := filepath.Abs(input)
 	if err != nil {
-		return docsInputSingle, input, fmt.Errorf("resolve input path: %w", err)
+		return target, input, fmt.Errorf("resolve input path: %w", err)
 	}
-	info, err := os.Stat(absPath)
-	if err != nil {
-		return docsInputSingle, absPath, fmt.Errorf("inspect input path: %w", err)
+	if _, err := os.Stat(absPath); err != nil {
+		return target, absPath, fmt.Errorf("inspect input path: %w", err)
 	}
-	if info.IsDir() {
-		return docsInputAggregate, absPath, nil
-	}
-	return docsInputSingle, absPath, nil
+	return target, absPath, nil
 }
 
 func isDocsRemoteInput(raw string) bool {
@@ -264,6 +277,7 @@ func loadDocsSource(input string, opts *docsOptions, httpClient *http.Client) (*
 		return nil, err
 	}
 	return &docsSource{
+		localSpec: !reportOrSpec.IsReport,
 		specBytes: reportOrSpec.SpecBytes,
 		basePath:  normalizedBasePath,
 		specPath:  input,

@@ -84,7 +84,7 @@ func buildDocsOutputStageCount(opts *docsOptions, diagnostics bool) int {
 	})
 }
 
-func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+func runDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
 	buildStart := time.Now()
 	renderer := term.activityRenderer(buildDocsOutputStageCount(opts, diagnostics != nil && diagnostics.enabled))
 	defer renderer.Close()
@@ -118,8 +118,14 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 		DeveloperMode:                      diagnostics != nil && diagnostics.enabled,
 		ArchiveExportURL:                   docsArchiveExportURLForServe(opts),
 		IncludeSpec:                        opts.includeSpec,
+		EnableContentPages:                 pressSource.localSpec,
+		GuidesFromDocsOnly:                 true,
 		LintResults:                        lintResults,
 		Footer:                             buildDocsFooterConfig(opts),
+		Theme:                              opts.siteTheme,
+		SiteLayouts:                        opts.siteLayouts,
+		TryIt:                              opts.tryIt,
+		AppURL:                             opts.siteAppURL,
 		MaxPatternRepeatBudget:             opts.maxPatternRepeatBudget,
 		MaxGeneratedStringBytes:            opts.maxGeneratedStringBytes,
 		MaxGeneratedMockBytes:              opts.maxGeneratedMockBytes,
@@ -134,16 +140,17 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 	var htmlStats *press.PressStatistics
 	var llmStats *press.PressStatistics
 	var site *ppmodel.Site
-	if !opts.noHTML {
-		htmlStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintHTML)
-		if err != nil {
-			return fmt.Errorf("html render failed: %w", err)
-		}
-	}
+	// Standalone HTML links to a guide's Markdown only if the file exists.
 	if !opts.noLLM {
 		llmStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintLLM)
 		if err != nil {
 			return fmt.Errorf("llm render failed: %w", err)
+		}
+	}
+	if !opts.noHTML {
+		htmlStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintHTML)
+		if err != nil {
+			return fmt.Errorf("html render failed: %w", err)
 		}
 	}
 	if !opts.noJSON {
@@ -180,7 +187,7 @@ func runDocsSingle(source *docsSource, opts *docsOptions, diagnostics *docsDiagn
 	renderer.Close()
 	terminal.PrintSummary(term.stdout, term.palette, site, htmlStats, llmStats, time.Since(buildStart), fileCount, totalBytes)
 	if opts.serve {
-		return serveDocsSingle(source, opts, site, lintResults)
+		return serveDocsSingle(ctx, source, opts, site, lintResults)
 	}
 	return nil
 }
@@ -270,7 +277,8 @@ func docsAllowRemoteReferences(flags *LintFlags) bool {
 	return flags.RemoteFlag
 }
 
-func runDocsAggregate(scanRoot string, opts *docsOptions, fileConfig *ppconfig.File, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+func runDocsAggregate(ctx context.Context, target press.BuildTarget, opts *docsOptions, fileConfig *ppconfig.File, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
+	scanRoot := target.Root
 	buildStart := time.Now()
 	scanStages := 1
 	if diagnostics != nil && diagnostics.enabled {
@@ -284,6 +292,7 @@ func runDocsAggregate(scanRoot string, opts *docsOptions, fileConfig *ppconfig.F
 		return err
 	}
 	cfg := buildDocsAggregateConfig(scanRoot, outputDir, docsAssetMode(opts), opts, fileConfig)
+	applyDocsBuildTarget(cfg, target)
 	if diagnostics != nil {
 		cfg.EntryConfigFingerprint = diagnostics.fingerprint
 	}
@@ -342,7 +351,7 @@ func runDocsAggregate(scanRoot string, opts *docsOptions, fileConfig *ppconfig.F
 	poolRenderer.Close()
 	terminal.PrintAggregateSummary(term.stdout, term.palette, catalog, stats, nil, nil, time.Since(buildStart), fileCount, totalBytes)
 	if opts.serve {
-		return serveDocsDirectory(opts, catalog.OutputDir, catalog.BaseURL)
+		return serveDocsDirectory(ctx, opts, catalog.OutputDir, catalog.BaseURL)
 	}
 	return nil
 }
@@ -363,7 +372,7 @@ func docsArchiveExportURLForServe(opts *docsOptions) string {
 	return ppserve.ArchiveExportPathForBaseURL(opts.baseURL)
 }
 
-func serveDocsSingle(source *docsSource, opts *docsOptions, site *ppmodel.Site, lintResults []*doctorRuleResult) error {
+func serveDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, site *ppmodel.Site, lintResults []*doctorRuleResult) error {
 	serveOpts := ppserve.Config{
 		Dir:           site.OutputDir,
 		BaseURL:       site.BaseURL,
@@ -371,11 +380,16 @@ func serveDocsSingle(source *docsSource, opts *docsOptions, site *ppmodel.Site, 
 	}
 	if !opts.disableExport {
 		archiveDirs, err := ppserve.RenderArchiveVariants(ppserve.ArchiveRenderOptions{
+			Theme:                              opts.siteTheme,
+			SiteLayouts:                        opts.siteLayouts,
+			AppURL:                             opts.siteAppURL,
 			Title:                              opts.title,
 			BasePath:                           source.basePath,
 			SpecPath:                           source.specPath,
 			SpecURL:                            source.specURL,
 			SpecBytes:                          source.specBytes,
+			EnableContentPages:                 source.localSpec,
+			GuidesFromDocsOnly:                 true,
 			IncludeSpec:                        opts.includeSpec,
 			LintResults:                        lintResults,
 			Footer:                             buildDocsFooterConfig(opts),
@@ -399,20 +413,20 @@ func serveDocsSingle(source *docsSource, opts *docsOptions, site *ppmodel.Site, 
 			serveOpts.DiagnosticsLLMArchiveDir = archiveDirs.DiagnosticsLLM
 		}
 	}
-	return serveDocsDirectoryWithConfig(opts, serveOpts)
+	return serveDocsDirectoryWithConfig(ctx, opts, serveOpts)
 }
 
-func serveDocsDirectory(opts *docsOptions, outputDir, baseURL string) error {
-	return serveDocsDirectoryWithConfig(opts, ppserve.Config{
+func serveDocsDirectory(ctx context.Context, opts *docsOptions, outputDir, baseURL string) error {
+	return serveDocsDirectoryWithConfig(ctx, opts, ppserve.Config{
 		Dir:           outputDir,
 		BaseURL:       baseURL,
 		DisableExport: opts.disableExport,
 	})
 }
 
-func serveDocsDirectoryWithConfig(opts *docsOptions, serveOpts ppserve.Config) error {
+func serveDocsDirectoryWithConfig(ctx context.Context, opts *docsOptions, serveOpts ppserve.Config) error {
 	fmt.Printf("serving http://127.0.0.1:%d from %s\n", opts.port, serveOpts.Dir)
-	return serveOpts.ListenAndServe(context.Background(), fmt.Sprintf(":%d", opts.port))
+	return serveOpts.ListenAndServe(ctx, fmt.Sprintf(":%d", opts.port))
 }
 
 func runDocsAggregateCatalogStage(renderer terminal.ActivityRenderer, ap *press.AggregatePrintingPress) (*ppmodel.CatalogSite, error) {
@@ -467,6 +481,18 @@ func countDocsCatalogSpecs(catalog *ppmodel.CatalogSite) int {
 	return total
 }
 
+// applyDocsBuildTarget carries what detection decided into the aggregate
+// config: the site kind and, for a file in docs mode, the one spec to build.
+func applyDocsBuildTarget(cfg *press.AggregatePrintingPressConfig, target press.BuildTarget) {
+	if cfg == nil {
+		return
+	}
+	cfg.SiteKind = target.SiteKind
+	if len(target.Include) > 0 {
+		cfg.Include = append([]string(nil), target.Include...)
+	}
+}
+
 func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsOptions, fileConfig *ppconfig.File) *press.AggregatePrintingPressConfig {
 	catalogTitle := opts.title
 	if override := strings.TrimSpace(opts.catalogTitle); override != "" {
@@ -489,13 +515,20 @@ func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsO
 		LLMMaxAggregateFileBytes:           opts.llmMaxAggregateFileBytes,
 		LLMGenerateMonoliths:               opts.llmGenerateMonoliths,
 		DisableSkippedRendering:            opts.disableSkippedRendering,
+		GuidesFromDocsOnly:                 true,
 		IncludeSpec:                        opts.includeSpec,
 		Footer:                             buildDocsFooterConfig(opts),
+		Theme:                              opts.siteTheme,
+		SiteLayouts:                        opts.siteLayouts,
+		TryIt:                              opts.tryIt,
+		AppURL:                             opts.siteAppURL,
 	}
 	if fileConfig == nil {
 		return cfg
 	}
 
+	cfg.Brand = fileConfig.SiteBrand()
+	cfg.NavPath = fileConfig.Site.Nav
 	cfg.Include = append([]string(nil), fileConfig.Scan.Include...)
 	cfg.IgnoreRules = append([]string(nil), fileConfig.Scan.IgnoreRules...)
 	cfg.NoiseSegments = append([]string(nil), fileConfig.Grouping.NoiseSegments...)
