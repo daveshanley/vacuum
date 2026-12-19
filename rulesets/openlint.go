@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/daveshanley/vacuum/plugin/jsruleset"
-	"github.com/dlclark/regexp2"
+	"github.com/dlclark/regexp2/v2"
 	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/jsonschema/v6"
 	"io"
