@@ -18,9 +18,63 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestSpectralReportSourceByContract(t *testing.T) {
+	const spec = "openapi: 3.0.3\ninfo: {title: Example, version: '1'}\npaths: {}\n"
+	const rules = "rules: {r: {given: '$.info', then: {field: description, function: truthy}}}"
+	for _, tc := range []struct {
+		name                      string
+		openLint, absolute, stdin bool
+	}{
+		{name: "native relative"},
+		{name: "native absolute", absolute: true},
+		{name: "OpenLint relative", openLint: true},
+		{name: "OpenLint absolute", openLint: true, absolute: true},
+		{name: "native stdin", stdin: true},
+		{name: "OpenLint stdin", openLint: true, stdin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.WriteFile("rules.yaml", []byte(rules), 0600))
+			require.NoError(t, os.WriteFile("api.yaml", []byte(spec), 0600))
+			abs, err := filepath.Abs("api.yaml")
+			require.NoError(t, err)
+			cmd := GetSpectralReportCommand()
+			cmd.PersistentFlags().Bool("openlint", false, "")
+			cmd.PersistentFlags().StringP("ruleset", "r", "", "")
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			args := []string{"-r", "rules.yaml"}
+			want := "api.yaml"
+			if tc.openLint {
+				args = append(args, "--openlint")
+				want = abs
+			}
+			switch {
+			case tc.stdin:
+				cmd.SetIn(strings.NewReader(spec))
+				args = append(args, "--stdin")
+				want = "stdin"
+			case tc.absolute:
+				args = append(args, abs)
+			default:
+				args = append(args, "api.yaml")
+			}
+			cmd.SetArgs(args)
+			require.NoError(t, cmd.Execute())
+			data, err := os.ReadFile("vacuum-spectral-report.json")
+			require.NoError(t, err)
+			var results []struct{ Source string }
+			require.NoError(t, json.Unmarshal(data, &results))
+			require.Len(t, results, 1)
+			require.Equal(t, want, results[0].Source)
+		})
+	}
+}
 
 func TestOpenLintIncompleteExecutionIsNotClean(t *testing.T) {
 	for _, err := range []error{
