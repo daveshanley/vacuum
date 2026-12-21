@@ -168,12 +168,72 @@ overrides:
 	require.Empty(t, rs.Rules)
 }
 
+func TestOpenLintPreparedRulesDoNotLeakAliasesToOriginal(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{"rules.yaml": `aliases: {A: ['$.absent']}
+rules: {r: {given: '#A', then: {function: falsy}}}
+overrides:
+  - files: ['current.yaml']
+    extends: []
+    aliases: {A: ['$.contact']}`})
+	current, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "current.yaml"), nil)
+	require.NoError(t, err)
+	original, err := current.ForOpenLintDocument(context.Background(), filepath.Join(dir, "original.yaml"), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"$.contact"}, current.Rules["r"].Given)
+	require.Equal(t, []string{"$.absent"}, original.Rules["r"].Given)
+}
+
+func TestOpenLintOverrideParentOrder(t *testing.T) {
+	for _, firstHasRules := range []bool{false, true} {
+		first, second := "", "    rules: {}"
+		if firstHasRules {
+			first, second = second, first
+		}
+		rs, dir := loadOpenLintTestSet(t, map[string]string{
+			"old.yaml": "rules: {old: {given: '$', then: {function: truthy}}}",
+			"a.yaml":   "rules: {r: {given: '$.first', then: {function: truthy}}}",
+			"b.yaml":   "rules: {r: {given: '$.last', then: {function: truthy}}}",
+			"rules.yaml": fmt.Sprintf(`extends: ./old.yaml
+rules: {old: error}
+overrides:
+  - files: ['*.yaml']
+    extends: ./a.yaml
+%s
+  - files: ['*.yaml']
+    extends: ./b.yaml
+%s
+`, first, second),
+		})
+		view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"$.last"}, view.Rules["r"].Given)
+		require.NotContains(t, view.Rules, "old")
+	}
+}
+
+func TestOpenLintOverrideCannotHideInvalidAlias(t *testing.T) {
+	raw, err := CreateRuleSetFromDataWithContract([]byte(`rules: {}
+overrides:
+  - files: ['api.yaml']
+    aliases: {A: ['#A']}
+    rules: {}
+  - files: ['api.yaml']
+    aliases: {A: ['$.contact']}
+    rules: {}`), model.OpenLintV1Draft)
+	require.NoError(t, err)
+	rs := BuildDefaultRuleSets().GenerateRuleSetFromSuppliedRuleSet(raw)
+	require.ErrorContains(t, rs.LoadError(), "circular")
+}
+
 func TestOpenLintCombinedAliasesRejectCycle(t *testing.T) {
-	rs, dir := loadOpenLintTestSet(t, map[string]string{"rules.yaml": `aliases: {Subject: ['$.info'], Title: ['#Subject.title']}
+	rs, dir := loadOpenLintTestSet(t, map[string]string{"rules.yaml": `aliases: {Subject: ['$.info'], Title: ['$.title']}
 rules: {}
 overrides:
   - files: ['api.yaml']
     aliases: {Subject: ['#Title']}
+    rules: {}
+  - files: ['*.yaml']
+    aliases: {Title: ['#Subject']}
     rules: {}`})
 	_, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
 	require.ErrorContains(t, err, "circular")
