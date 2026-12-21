@@ -109,7 +109,7 @@ components:
 	require.NoError(t, os.WriteFile(original, spec, 0o600))
 	require.NoError(t, os.WriteFile(current, spec, 0o600))
 
-	assert.True(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil))
+	assert.True(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil, nil))
 }
 
 func TestOriginalSpecCanReuseCurrentResults_CustomFunctionsRequireOriginalLint(t *testing.T) {
@@ -128,7 +128,7 @@ paths: {}
 	customFunctions := map[string]model.RuleFunction{
 		"original-shortcut-test": originalShortcutTestFunction{},
 	}
-	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, "", customFunctions))
+	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, "", customFunctions, nil))
 }
 
 func TestOriginalSpecCanReuseCurrentResults_CustomBaseRequiresOriginalLint(t *testing.T) {
@@ -146,7 +146,7 @@ paths: {}
 	require.NoError(t, os.WriteFile(original, spec, 0o600))
 	require.NoError(t, os.WriteFile(current, spec, 0o600))
 
-	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, customBase, nil))
+	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, customBase, nil, nil))
 }
 
 func TestOriginalSpecCanReuseCurrentResults_ExternalRefsNeedOriginalLintAcrossDifferentFiles(t *testing.T) {
@@ -166,8 +166,8 @@ components:
 	require.NoError(t, os.WriteFile(original, spec, 0o600))
 	require.NoError(t, os.WriteFile(current, spec, 0o600))
 
-	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil))
-	assert.True(t, originalSpecCanReuseCurrentResults(original, spec, original, "", nil))
+	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil, nil))
+	assert.True(t, originalSpecCanReuseCurrentResults(original, spec, original, "", nil, nil))
 }
 
 func TestOriginalSpecCanReuseCurrentResults_MirroredExternalRefs(t *testing.T) {
@@ -197,10 +197,10 @@ components:
 	require.NoError(t, os.WriteFile(filepath.Join(originalDir, "common.yaml"), common, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(currentDir, "common.yaml"), common, 0o600))
 
-	assert.True(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil))
+	assert.True(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil, nil))
 
 	require.NoError(t, os.WriteFile(filepath.Join(currentDir, "common.yaml"), []byte("Thing:\n  type: integer\n"), 0o600))
-	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil))
+	assert.False(t, originalSpecCanReuseCurrentResults(original, spec, current, "", nil, nil))
 }
 
 func TestApplyOriginalDiffToValues_ReuseCurrentResultsUsesCanonicalStats(t *testing.T) {

@@ -282,7 +282,7 @@ func runLint(cmd *cobra.Command, args []string) (runErr error) {
 		if flags.ChangesFlag != "" || flags.OriginalFlag != "" {
 			var changesErr error
 			if flags.OriginalFlag != "" {
-				unchangedOriginalSpec = originalSpecCanReuseCurrentResults(flags.OriginalFlag, specBytes, fileName, resolvedBase, functionManager.GetCustomFunctions())
+				unchangedOriginalSpec = originalSpecCanReuseCurrentResults(flags.OriginalFlag, specBytes, fileName, resolvedBase, functionManager.GetCustomFunctions(), selectedRS)
 				if unchangedOriginalSpec {
 					documentChanges = emptyDocumentChanges()
 				} else {
