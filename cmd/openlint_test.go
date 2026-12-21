@@ -76,6 +76,39 @@ func TestSpectralReportSourceByContract(t *testing.T) {
 	}
 }
 
+func TestOpenLintOriginalAppliesOverridesToIdenticalFilesByName(t *testing.T) {
+	t.Chdir(t.TempDir())
+	spec := []byte("openapi: 3.0.3\ninfo: {title: Test, version: '1'}\npaths: {}\n")
+	for _, file := range []string{"original.yaml", "current.yaml"} {
+		require.NoError(t, os.WriteFile(file, spec, 0600))
+	}
+	require.NoError(t, os.WriteFile("base.yaml", []byte(`aliases: {A: ['$.absent']}
+rules: {r: {given: '#A', then: {function: falsy}}}
+overrides:
+  - files: ['current.yaml']
+    extends: []
+    aliases: {A: ['$.info.title']}`), 0600))
+	require.NoError(t, os.WriteFile("rules.yaml", []byte("extends: ./base.yaml\nrules: {}"), 0600))
+	cmd := GetSpectralReportCommand()
+	cmd.PersistentFlags().Bool("openlint", false, "")
+	cmd.PersistentFlags().StringP("ruleset", "r", "", "")
+	cmd.PersistentFlags().String("original", "", "")
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--openlint", "-r", "rules.yaml", "--original", "original.yaml", "current.yaml", "out.json"})
+	require.NoError(t, cmd.Execute())
+	data, err := os.ReadFile("out.json")
+	require.NoError(t, err)
+	var findings []struct {
+		Code string
+		Path []string
+	}
+	require.NoError(t, json.Unmarshal(data, &findings))
+	require.Len(t, findings, 1)
+	require.Equal(t, "r", findings[0].Code)
+	require.Equal(t, []string{"info", "title"}, findings[0].Path)
+}
+
 func TestOpenLintIncompleteExecutionIsNotClean(t *testing.T) {
 	for _, err := range []error{
 		&motor.RuleExecutionError{Kind: motor.RuleErrorFunction, Err: errors.New("function failed")},

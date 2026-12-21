@@ -555,6 +555,23 @@ type openLintPointerOverride struct {
 	rules map[string]any
 }
 
+// HasOpenLintOverrides reports whether an OpenLint ruleset or a parent can
+// select different rules for byte-identical files at different paths.
+func (rs *RuleSet) HasOpenLintOverrides() bool {
+	if rs == nil || rs.openLint == nil {
+		return false
+	}
+	if len(rs.openLint.Overrides) > 0 {
+		return true
+	}
+	for _, parent := range rs.openLintParents {
+		if parent.HasOpenLintOverrides() {
+			return true
+		}
+	}
+	return false
+}
+
 // ForOpenLintDocument prepares an isolated rule set for a source document.
 // Loading-time definitions remain immutable across concurrent invocations.
 func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detect func([]string) map[string]bool) (*RuleSet, error) {

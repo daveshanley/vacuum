@@ -16,6 +16,7 @@ import (
 	"github.com/daveshanley/vacuum/arazzo"
 	"github.com/daveshanley/vacuum/model"
 	"github.com/daveshanley/vacuum/motor"
+	"github.com/daveshanley/vacuum/rulesets"
 	"github.com/daveshanley/vacuum/utils"
 	drModel "github.com/pb33f/doctor/model"
 	"github.com/pb33f/go-yaml"
@@ -144,7 +145,11 @@ func lintOriginalSpecForDiff(originalPath string, template *motor.RuleSetExecuti
 	}, nil
 }
 
-func originalSpecCanReuseCurrentResults(originalPath string, currentBytes []byte, currentPath string, currentBase string, customFunctions map[string]model.RuleFunction) bool {
+func originalSpecCanReuseCurrentResults(originalPath string, currentBytes []byte, currentPath string, currentBase string, customFunctions map[string]model.RuleFunction, ruleSet *rulesets.RuleSet) bool {
+	// File globs can select different rules even when the documents are identical.
+	if originalPath != currentPath && ruleSet.HasOpenLintOverrides() {
+		return false
+	}
 	// Arazzo sources use sourceDescriptions, outside the $ref comparison below.
 	// Re-lint both source graphs even when the root document is unchanged.
 	if format, err := arazzo.DetectFormat(currentBytes); format != "" || err != nil {
@@ -182,11 +187,13 @@ func applyOriginalDiffToResultSet(opts originalResultSetDiffOptions) (*wcModel.D
 
 	var customFunctions map[string]model.RuleFunction
 	var currentBase string
+	var ruleSet *rulesets.RuleSet
 	if opts.Execution != nil {
+		ruleSet = opts.Execution.RuleSet
 		customFunctions = opts.Execution.CustomFunctions
 		currentBase = opts.Execution.Base
 	}
-	if originalSpecCanReuseCurrentResults(opts.OriginalPath, opts.CurrentBytes, opts.CurrentPath, currentBase, customFunctions) {
+	if originalSpecCanReuseCurrentResults(opts.OriginalPath, opts.CurrentBytes, opts.CurrentPath, currentBase, customFunctions, ruleSet) {
 		opts.ResultSet.Results = nil
 		return emptyDocumentChanges(), true, nil
 	}
