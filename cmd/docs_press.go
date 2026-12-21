@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -86,13 +87,24 @@ func buildDocsOutputStageCount(opts *docsOptions, diagnostics bool) int {
 
 func runDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, diagnostics *docsDiagnosticsContext, term *docsTerminal) error {
 	buildStart := time.Now()
-	renderer := term.activityRenderer(buildDocsOutputStageCount(opts, diagnostics != nil && diagnostics.enabled))
-	defer renderer.Close()
-
 	outputDir, err := normalizeDocsOutputDir(opts.outputDir)
 	if err != nil {
 		return err
 	}
+	guidesDir := docsSingleGuidesDir(source, opts)
+	if err := checkDocsOutputOutsideGuides(opts.outputDir, "or pass --no-guides", guidesDir); err != nil {
+		return err
+	}
+
+	stages := buildDocsOutputStageCount(opts, diagnostics != nil && diagnostics.enabled)
+	// An HTML-only build must not link guides to Markdown left by an earlier
+	// build, so it reads the model first and removes those files.
+	sweepGuideMarkdown := guidesDir != "" && opts.noLLM && !opts.noHTML
+	if sweepGuideMarkdown {
+		stages++
+	}
+	renderer := term.activityRenderer(stages)
+	defer renderer.Close()
 
 	var lintResults []*doctorRuleResult
 	if diagnostics != nil && diagnostics.enabled {
@@ -118,7 +130,7 @@ func runDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, d
 		DeveloperMode:                      diagnostics != nil && diagnostics.enabled,
 		ArchiveExportURL:                   docsArchiveExportURLForServe(opts),
 		IncludeSpec:                        opts.includeSpec,
-		EnableContentPages:                 pressSource.localSpec,
+		EnableContentPages:                 guidesDir != "",
 		GuidesFromDocsOnly:                 true,
 		LintResults:                        lintResults,
 		Footer:                             buildDocsFooterConfig(opts),
@@ -145,6 +157,15 @@ func runDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions, d
 		llmStats, err = terminal.RunWithActivity(pp, renderer, pp.PrintLLM)
 		if err != nil {
 			return fmt.Errorf("llm render failed: %w", err)
+		}
+	}
+	if sweepGuideMarkdown {
+		site, err = terminal.RunWithActivity(pp, renderer, pp.PressModel)
+		if err != nil {
+			return fmt.Errorf("model build failed: %w", err)
+		}
+		if err := removeStaleDocsGuideMarkdown(site); err != nil {
+			return fmt.Errorf("unable to remove stale guide markdown: %w", err)
 		}
 	}
 	if !opts.noHTML {
@@ -291,6 +312,9 @@ func runDocsAggregate(ctx context.Context, target press.BuildTarget, opts *docsO
 	if err != nil {
 		return err
 	}
+	if err := checkDocsOutputOutsideGuides(outputDir, "", docsCatalogGuidesDirs(scanRoot, outputDir)...); err != nil {
+		return err
+	}
 	cfg := buildDocsAggregateConfig(scanRoot, outputDir, docsAssetMode(opts), opts, fileConfig)
 	applyDocsBuildTarget(cfg, target)
 	if diagnostics != nil {
@@ -388,7 +412,7 @@ func serveDocsSingle(ctx context.Context, source *docsSource, opts *docsOptions,
 			SpecPath:                           source.specPath,
 			SpecURL:                            source.specURL,
 			SpecBytes:                          source.specBytes,
-			EnableContentPages:                 source.localSpec,
+			EnableContentPages:                 docsSingleGuidesDir(source, opts) != "",
 			GuidesFromDocsOnly:                 true,
 			IncludeSpec:                        opts.includeSpec,
 			LintResults:                        lintResults,
@@ -479,6 +503,149 @@ func countDocsCatalogSpecs(catalog *ppmodel.CatalogSite) int {
 		total += service.SpecCount
 	}
 	return total
+}
+
+// docsSingleGuidesDir returns the docs/ folder a single-spec build reads guides
+// from, or "" when the build reads none: a remote spec, a saved report,
+// --no-guides, or no such folder.
+func docsSingleGuidesDir(source *docsSource, opts *docsOptions) string {
+	if source == nil || !source.localSpec || (opts != nil && opts.noGuides) {
+		return ""
+	}
+	if source.basePath == "" || strings.Contains(source.basePath, "://") {
+		return ""
+	}
+	return existingDocsGuidesDir(filepath.Dir(source.specPath))
+}
+
+// docsCatalogGuidesDirs returns the guides folders of a directory build that
+// outputDir could sit inside: docs/ at the scan root, and any docs/ folder on
+// the way up from outputDir that has a specification beside it. It reads the
+// folders itself because discovery already writes build state to outputDir.
+func docsCatalogGuidesDirs(scanRoot, outputDir string) []string {
+	dirs := []string{existingDocsGuidesDir(scanRoot)}
+	for current := outputDir; current != scanRoot && docsPathWithin(current, scanRoot); {
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		if guides := existingDocsGuidesDir(parent); guides != "" && docsPathWithin(current, guides) && docsDirHoldsSpec(parent) {
+			dirs = append(dirs, guides)
+		}
+		current = parent
+	}
+	return dirs
+}
+
+// docsDirHoldsSpec reports whether dir directly holds an OpenAPI or AsyncAPI
+// document, by the detection that directory discovery uses.
+func docsDirHoldsSpec(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(entry.Name())) {
+		case ".yaml", ".yml", ".json":
+		default:
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		if _, err := press.DetectSpecIdentity(content); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func existingDocsGuidesDir(parent string) string {
+	dir := filepath.Join(parent, "docs")
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return ""
+	}
+	return dir
+}
+
+// checkDocsOutputOutsideGuides refuses an output directory that is a guides
+// folder or sits inside one. The build would write rendered Markdown over the
+// guide sources, and the next build would read its own output as guides.
+func checkDocsOutputOutsideGuides(rawOutputDir, alternative string, guidesDirs ...string) error {
+	outputDir, err := normalizeDocsAggregateOutputDir(rawOutputDir)
+	if err != nil {
+		return err
+	}
+	for _, guidesDir := range guidesDirs {
+		if guidesDir == "" || !docsPathWithin(outputDir, guidesDir) {
+			continue
+		}
+		hint := "choose another --output"
+		if alternative != "" {
+			hint += ", " + alternative
+		}
+		return fmt.Errorf("output directory %s is inside the guides folder %s, so the build would overwrite the guides: %s", outputDir, guidesDir, hint)
+	}
+	return nil
+}
+
+// docsPathWithin reports whether path is dir or sits inside it. dir exists, so
+// links and case-insensitive names are compared as files, not as text.
+func docsPathWithin(path, dir string) bool {
+	if rel, err := filepath.Rel(dir, path); err == nil && filepath.IsLocal(rel) {
+		return true
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	for current := path; ; {
+		if info, err := os.Stat(current); err == nil && os.SameFile(info, dirInfo) {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
+}
+
+// removeStaleDocsGuideMarkdown deletes guide Markdown in the output directory
+// that differs from what this build would write. Standalone HTML links to a
+// guide's Markdown whenever the file exists.
+func removeStaleDocsGuideMarkdown(site *ppmodel.Site) error {
+	if site == nil {
+		return nil
+	}
+	for _, page := range site.ContentPages {
+		if page == nil || page.MarkdownHref == "" {
+			continue
+		}
+		href := filepath.FromSlash(page.MarkdownHref)
+		if !filepath.IsLocal(href) {
+			continue
+		}
+		target := filepath.Join(site.OutputDir, href)
+		if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		current, err := os.ReadFile(target)
+		if err != nil {
+			return err
+		}
+		if string(current) == page.Markdown {
+			continue
+		}
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // applyDocsBuildTarget carries what detection decided into the aggregate

@@ -42,7 +42,8 @@ func GetDocsCommand() *cobra.Command {
 
 Put Markdown guides under docs/ next to the local specification or at the
 catalog root. Markdown outside these folders is excluded. Use --mode docs
-for a full site with the API under services/.
+for a full site with the API under services/. Use --no-guides to build a
+single specification without its guides.
 
 The source API contract is not shipped in generated output by default. Use
 --include-spec to render and expose it with linked source locations.`,
@@ -93,6 +94,7 @@ The source API contract is not shipped in generated output by default. Use
 	cmd.Flags().BoolVar(&opts.noHTML, "no-html", false, "Skip HTML output")
 	cmd.Flags().BoolVar(&opts.noLLM, "no-llm", false, "Skip LLM output")
 	cmd.Flags().BoolVar(&opts.noJSON, "no-json", false, "Skip JSON artifact output")
+	cmd.Flags().BoolVar(&opts.noGuides, "no-guides", false, "Skip the Markdown guides under docs/ beside a single specification")
 	cmd.Flags().BoolVar(&opts.noDiagnostics, "no-diagnostics", false, "Skip lint diagnostics in generated docs")
 	cmd.Flags().BoolVar(&opts.publish, "publish", false, "Build hosted/served HTML assets without starting a local server")
 	cmd.Flags().BoolVar(&opts.serve, "serve", false, "Serve the rendered output after building")
@@ -139,6 +141,9 @@ func runDocs(cmd *cobra.Command, input string, opts *docsOptions) (err error) {
 	}
 
 	if target.Directory {
+		if opts.noGuides {
+			return fmt.Errorf("--no-guides works with a single specification: a directory build always reads its docs/ folders")
+		}
 		fetchConfig, err := GetFetchConfig(lintFlags)
 		if err != nil {
 			return err

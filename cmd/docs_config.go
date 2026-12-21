@@ -47,6 +47,7 @@ type docsOptions struct {
 	noHTML                             bool
 	noLLM                              bool
 	noJSON                             bool
+	noGuides                           bool
 	noDiagnostics                      bool
 	publish                            bool
 	serve                              bool

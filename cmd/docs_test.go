@@ -357,6 +357,121 @@ func TestRunDocsSingleLinksGuideMarkdownOnFirstBuild(t *testing.T) {
 	}
 }
 
+// writeDocsGuideFixture writes a spec with one guide under docs/ and returns
+// the spec path and the guide path.
+func writeDocsGuideFixture(t *testing.T, root, guide string) (string, string) {
+	t.Helper()
+	specPath := filepath.Join(root, "openapi.yaml")
+	guidePath := filepath.Join(root, "docs", "setup.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(guidePath), 0o755))
+	require.NoError(t, os.WriteFile(specPath, []byte(docsDiagnosticsSpec("Notes")), 0o644))
+	require.NoError(t, os.WriteFile(guidePath, []byte(guide), 0o644))
+	return specPath, guidePath
+}
+
+func TestRunDocsSingleRefusesOutputInsideGuides(t *testing.T) {
+	root := t.TempDir()
+	guide := "---\ntitle: Setup guide\n---\n# Setup\n"
+	specPath, guidePath := writeDocsGuideFixture(t, root, guide)
+	source, err := loadDocsSource(specPath, &docsOptions{}, nil)
+	require.NoError(t, err)
+	term := newDocsTerminal(io.Discard, io.Discard, false)
+	defer term.finish(nil)
+
+	for _, out := range []string{filepath.Join(root, "docs"), filepath.Join(root, "docs", "site")} {
+		err := runDocsSingle(t.Context(), source, &docsOptions{outputDir: out, noJSON: true, noLogo: true}, nil, term)
+		assert.ErrorContains(t, err, "inside the guides folder")
+		assert.ErrorContains(t, err, "--no-guides")
+	}
+	assert.NoFileExists(t, filepath.Join(root, "docs", "index.html"))
+	written, err := os.ReadFile(guidePath)
+	require.NoError(t, err)
+	assert.Equal(t, guide, string(written))
+
+	// Without guides the same folder is only an output directory.
+	out := filepath.Join(root, "docs")
+	require.NoError(t, runDocsSingle(t.Context(), source, &docsOptions{outputDir: out, noJSON: true, noLogo: true, noGuides: true}, nil, term))
+	assert.FileExists(t, filepath.Join(out, "index.html"))
+	assert.NoFileExists(t, filepath.Join(out, "setup.html"))
+	written, err = os.ReadFile(guidePath)
+	require.NoError(t, err)
+	assert.Equal(t, guide, string(written))
+}
+
+func TestRunDocsAggregateRefusesOutputInsideGuides(t *testing.T) {
+	root := t.TempDir()
+	service := filepath.Join(root, "apis", "notes")
+	_, serviceGuide := writeDocsGuideFixture(t, service, "# Service setup\n")
+	rootGuide := filepath.Join(root, "docs", "welcome.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(rootGuide), 0o755))
+	require.NoError(t, os.WriteFile(rootGuide, []byte("# Welcome\n"), 0o644))
+	target, _, err := detectDocsBuildTarget(root, "")
+	require.NoError(t, err)
+	term := newDocsTerminal(io.Discard, io.Discard, false)
+	defer term.finish(nil)
+
+	for _, guides := range []string{filepath.Dir(rootGuide), filepath.Dir(serviceGuide)} {
+		opts := &docsOptions{outputDir: filepath.Join(guides, "site"), noLLM: true, noJSON: true, noLogo: true}
+		err := runDocsAggregate(t.Context(), target, opts, nil, nil, term)
+		assert.ErrorContains(t, err, "inside the guides folder "+guides)
+		assert.NoDirExists(t, filepath.Join(guides, "site"))
+	}
+}
+
+func TestDocsNoGuides(t *testing.T) {
+	root := t.TempDir()
+	specPath, _ := writeDocsGuideFixture(t, root, "# Setup\n")
+	source, err := loadDocsSource(specPath, &docsOptions{}, nil)
+	require.NoError(t, err)
+	term := newDocsTerminal(io.Discard, io.Discard, false)
+	defer term.finish(nil)
+
+	for _, noGuides := range []bool{false, true} {
+		out := t.TempDir()
+		opts := &docsOptions{outputDir: out, noJSON: true, noLogo: true, noGuides: noGuides}
+		require.NoError(t, runDocsSingle(t.Context(), source, opts, nil, term))
+		if noGuides {
+			assert.NoFileExists(t, filepath.Join(out, "setup.html"))
+			assert.NoFileExists(t, filepath.Join(out, "setup.md"))
+		} else {
+			assert.FileExists(t, filepath.Join(out, "setup.html"))
+			assert.FileExists(t, filepath.Join(out, "setup.md"))
+		}
+	}
+
+	err = runDocs(GetDocsCommand(), root, &docsOptions{outputDir: t.TempDir(), noLogo: true, noGuides: true})
+	assert.ErrorContains(t, err, "--no-guides works with a single specification")
+}
+
+func TestRunDocsSingleRemovesStaleGuideMarkdown(t *testing.T) {
+	root := t.TempDir()
+	specPath, guidePath := writeDocsGuideFixture(t, root, "# Setup\n\nOld text.\n")
+	source, err := loadDocsSource(specPath, &docsOptions{}, nil)
+	require.NoError(t, err)
+	term := newDocsTerminal(io.Discard, io.Discard, false)
+	defer term.finish(nil)
+	out := t.TempDir()
+	build := func(noLLM bool) string {
+		opts := &docsOptions{outputDir: out, noLLM: noLLM, noJSON: true, noLogo: true, publish: true}
+		require.NoError(t, runDocsSingle(t.Context(), source, opts, nil, term))
+		page, err := os.ReadFile(filepath.Join(out, "setup.html"))
+		require.NoError(t, err)
+		return string(page)
+	}
+
+	assert.Contains(t, build(false), `href="setup.md"`)
+
+	// Markdown that still matches the guide is kept and linked.
+	assert.Contains(t, build(true), `href="setup.md"`)
+	assert.FileExists(t, filepath.Join(out, "setup.md"))
+
+	require.NoError(t, os.WriteFile(guidePath, []byte("# Setup\n\nNew text.\n"), 0o644))
+	page := build(true)
+	assert.Contains(t, page, "New text.")
+	assert.NotContains(t, page, `href="setup.md"`)
+	assert.NoFileExists(t, filepath.Join(out, "setup.md"))
+}
+
 func TestPrepareDocsPressSourceBundlesExplodedSpecBeforeDoctor(t *testing.T) {
 	root := t.TempDir()
 	specPath := writeDocsExplodedSpecFixture(t, root)
