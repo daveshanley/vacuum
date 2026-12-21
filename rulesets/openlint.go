@@ -40,13 +40,14 @@ var openLintSchema string
 var openLintOpenAPIPackage []byte
 
 type openLintDefinition struct {
-	Overrides     []map[string]any `json:"overrides"`
-	ParserOptions map[string]any   `json:"parserOptions"`
-	Functions     []string         `json:"functions"`
-	FunctionsDir  string           `json:"functionsDir"`
-	client        *http.Client
-	pointers      []openLintPointerOverride
-	scopes        []*RuleSet
+	Overrides       []map[string]any `json:"overrides"`
+	ParserOptions   map[string]any   `json:"parserOptions"`
+	Functions       []string         `json:"functions"`
+	FunctionsDir    string           `json:"functionsDir"`
+	client          *http.Client
+	parserOverrides map[string]any
+	pointers        []openLintPointerOverride
+	scopes          []*RuleSet
 }
 
 // An alias scope can be shared by several overrides. It is independent of the
@@ -611,7 +612,7 @@ func (rs *RuleSet) prepareOpenLintDocument(ctx context.Context, source string, d
 	definition := *rs.openLint
 	definition.pointers = nil
 	definition.scopes = nil
-	definition.ParserOptions = maps.Clone(rs.openLint.ParserOptions)
+	definition.parserOverrides = nil
 	result.openLint = &definition
 	if err := result.prepareOpenLintParents(ctx, source); err != nil {
 		return nil, err
@@ -728,12 +729,10 @@ func (rs *RuleSet) applyOpenLintOverrides(ctx context.Context, source string) er
 		}
 		rs.openLint.scopes = append(rs.openLint.scopes, fragment)
 		if len(fragment.openLint.ParserOptions) > 0 {
-			if rs.openLint.ParserOptions == nil {
-				rs.openLint.ParserOptions = map[string]any{}
+			if rs.openLint.parserOverrides == nil {
+				rs.openLint.parserOverrides = make(map[string]any)
 			}
-			for key, value := range fragment.openLint.ParserOptions {
-				rs.openLint.ParserOptions[key] = value
-			}
+			maps.Copy(rs.openLint.parserOverrides, fragment.openLint.ParserOptions)
 		}
 	}
 	// Replacing a parent also drops its pointer severities. Direct pointer
@@ -932,6 +931,9 @@ func openLintSeverity(value any, fallback string) string {
 func (rs *RuleSet) ParserSeverity(kind, fallback string) string {
 	if rs == nil || rs.openLint == nil {
 		return fallback
+	}
+	if value, ok := rs.openLint.parserOverrides[kind]; ok {
+		return openLintSeverity(value, fallback)
 	}
 	return openLintSeverity(rs.openLint.ParserOptions[kind], fallback)
 }
