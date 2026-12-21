@@ -183,6 +183,26 @@ overrides:
 	require.Equal(t, []string{"$.absent"}, original.Rules["r"].Given)
 }
 
+func TestOpenLintOriginalKeepsDeclaredParserSettings(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{"rules.yaml": `rules: {}
+parserOptions: {duplicateKeys: off}
+overrides:
+  - files: ['current.yaml']
+    rules: {}
+    parserOptions: {duplicateKeys: warn, incompatibleValues: off}
+  - files: ['current.yaml']
+    rules: {}
+    parserOptions: {duplicateKeys: error}`})
+	current, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "current.yaml"), nil)
+	require.NoError(t, err)
+	original, err := current.ForOpenLintDocument(context.Background(), filepath.Join(dir, "original.yaml"), nil)
+	require.NoError(t, err)
+	require.Equal(t, "error", current.ParserSeverity("duplicateKeys", "warn"))
+	require.Equal(t, "off", current.ParserSeverity("incompatibleValues", "error"))
+	require.Equal(t, "off", original.ParserSeverity("duplicateKeys", "warn"))
+	require.Equal(t, "error", original.ParserSeverity("incompatibleValues", "error"))
+}
+
 func TestOpenLintOverrideParentOrder(t *testing.T) {
 	for _, firstHasRules := range []bool{false, true} {
 		first, second := "", "    rules: {}"
