@@ -187,12 +187,18 @@ func (rsm ruleSetsModel) generateOpenLintRuleSetWithContext(parent context.Conte
 		// Overrides participate in cycle detection even when no document matches.
 		// Their rules remain separate until ForOpenLintDocument applies them.
 		for _, override := range rs.openLint.Overrides {
+			if err := rs.validateOpenLintOverrideAliases(override); err != nil {
+				return err
+			}
 			if err := walkExtends(override["extends"], false); err != nil {
 				return err
 			}
 		}
 		rs.openLint.client = client
-		if err := rs.compileOpenLintRules(nil); err != nil {
+		if err := rs.assembleOpenLintRules(); err != nil {
+			return err
+		}
+		if err := rs.renderOpenLintRules(nil, false); err != nil {
 			return err
 		}
 		complete[rs] = true
@@ -204,7 +210,23 @@ func (rsm ruleSetsModel) generateOpenLintRuleSetWithContext(parent context.Conte
 	return root
 }
 
-func (rs *RuleSet) compileOpenLintRules(matches map[string]bool) error {
+// A sibling override can change an alias's value, but cannot declare it for this rule.
+func (rs *RuleSet) validateOpenLintOverrideAliases(override map[string]any) error {
+	rules, _ := override["rules"].(map[string]any)
+	local, _ := override["aliases"].(map[string]any)
+	for name, value := range rules {
+		rule, _ := value.(map[string]any)
+		for _, path := range openLintGiven(rule["given"]) {
+			ref, _, ok := parseAliasRef(path)
+			if ok && local[ref] == nil && rs.ParsedAliases[ref] == nil {
+				return fmt.Errorf("rule %q: unknown alias: #%s in rule given path", name, ref)
+			}
+		}
+	}
+	return nil
+}
+
+func (rs *RuleSet) assembleOpenLintRules() error {
 	definitions := map[string]openLintRule{}
 	for i, parent := range rs.openLintParents {
 		for name, rule := range parent.openLintRules {
@@ -236,7 +258,7 @@ func (rs *RuleSet) compileOpenLintRules(matches map[string]bool) error {
 	}
 
 	rs.openLintRules = definitions
-	return rs.renderOpenLintRules(matches, false)
+	return nil
 }
 
 func (rs *RuleSet) renderOpenLintRules(matches map[string]bool, includeDisabled bool) error {
@@ -508,9 +530,18 @@ func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detec
 		result.openLintParents = append(result.openLintParents, prepared)
 		result.openLint.pointers = append(result.openLint.pointers, prepared.openLint.pointers...)
 	}
-	if err := result.compileOpenLintRules(nil); err != nil {
+	if err := result.assembleOpenLintRules(); err != nil {
 		return nil, err
 	}
+	// Loading already validated the original selectors. For a raw RuleSet,
+	// validate them before an override can replace an invalid definition.
+	if rs.openLintRules == nil && len(rs.openLint.Overrides) > 0 {
+		if err := result.renderOpenLintRules(nil, false); err != nil {
+			return nil, err
+		}
+	}
+	var combined map[string]*ParsedAlias
+	var hasOverrideRules bool
 	for _, override := range rs.openLint.Overrides {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -531,7 +562,9 @@ func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detec
 		}
 		raw := maps.Clone(override)
 		delete(raw, "files")
-		if _, ok := raw["rules"]; !ok {
+		_, hasRules := raw["rules"]
+		hasOverrideRules = hasOverrideRules || hasRules
+		if !hasRules {
 			raw["rules"] = map[string]any{}
 		}
 		data, err := json.Marshal(raw)
@@ -544,17 +577,12 @@ func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detec
 		}
 		fragment.sourceLocation = rs.sourceLocation
 		fragment.readLocalFile = rs.readLocalFile
-		aliases := maps.Clone(rs.Aliases)
-		if aliases == nil {
-			aliases = map[string]any{}
-		}
-		for name, value := range fragment.Aliases {
-			aliases[name] = value
-		}
-		fragment.Aliases = aliases
-		fragment.ParsedAliases, err = ParseAliases(aliases)
-		if err != nil {
-			return nil, err
+		if len(fragment.ParsedAliases) > 0 {
+			if combined == nil {
+				combined = make(map[string]*ParsedAlias, len(result.ParsedAliases)+len(fragment.ParsedAliases))
+				maps.Copy(combined, result.ParsedAliases)
+			}
+			maps.Copy(combined, fragment.ParsedAliases)
 		}
 		if _, has := override["formats"]; !has {
 			fragment.Formats = rs.Formats
@@ -580,7 +608,7 @@ func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detec
 			}
 		}
 		if _, hasExtends := override["extends"]; hasExtends {
-			if _, hasRules := override["rules"]; !hasRules {
+			if !hasRules {
 				for name, rule := range result.openLintRules {
 					if _, own := rs.RuleDefinitions[name]; !own && rule.owner != result {
 						delete(result.openLintRules, name)
@@ -588,12 +616,32 @@ func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detec
 				}
 			}
 			for name, rule := range fragment.openLintRules {
+				// Without rules, extends replaces the parents. Local Rule Objects
+				// still redefine the corresponding rules from the new parents.
+				if local := result.openLintRules[name]; !hasRules && local.givenScope == result {
+					maps.Copy(rule.properties, local.properties)
+					local.properties = rule.properties
+					result.openLintRules[name] = local
+					continue
+				}
 				result.openLintRules[name] = rule
 			}
 		}
 		if err = applyOpenLintDefinitions(result.openLintRules, values, fragment); err != nil {
 			return nil, err
 		}
+	}
+	// Only Rule Objects from matching overrides see the combined aliases.
+	// If no matching override has rules, the ruleset's own Rule Objects do.
+	if hasOverrideRules {
+		if combined == nil {
+			combined = result.ParsedAliases
+		}
+		for _, scope := range result.openLint.scopes {
+			scope.ParsedAliases = combined
+		}
+	} else if combined != nil {
+		result.ParsedAliases = combined
 	}
 	var matches map[string]bool
 	if detect != nil {
