@@ -50,5 +50,5 @@ func renderOpenLintContract(cmd *cobra.Command) {
 	if formats, _ := cmd.Flags().GetStringSlice("format"); len(formats) > 0 {
 		return
 	}
-	tui.RenderInfo("OpenLint contract: %s", model.OpenLintV1Draft)
+	tui.RenderInfo("Using the OpenLint v1 draft")
 }
