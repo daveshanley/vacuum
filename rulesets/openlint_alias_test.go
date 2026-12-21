@@ -5,9 +5,12 @@ package rulesets
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/daveshanley/vacuum/model"
 	"github.com/pb33f/testify/require"
 )
 
@@ -35,5 +38,150 @@ rules: {r: error, untouched: true}
 		require.Equal(t, "inherited", view.Rules["r"].Message)
 		require.Equal(t, "error", view.Rules["r"].Severity)
 		require.Equal(t, []string{"$.info"}, view.Rules["untouched"].Given)
+	}
+}
+
+func TestOpenLintRejectsAliasOutsideDeclarationScope(t *testing.T) {
+	for name, data := range map[string]string{
+		"parent only": `extends: ./base.yaml
+rules: {r: {given: '#Subject', then: {function: truthy}}}`,
+		"other override only": `rules: {}
+overrides:
+  - files: ['api.yaml']
+    aliases: {Subject: ['$.contact']}
+    rules: {}
+  - files: ['api.yaml']
+    rules: {r: {given: ['$.info', '#Subject.title'], then: {function: truthy}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			base := "aliases: {Subject: ['$.info']}\nrules: {r: {given: '#Subject', then: {function: falsy}}}"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(base), 0600))
+			path := filepath.Join(dir, "rules.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+			rs, err := LoadLocalRuleSetWithContract(context.Background(), path, model.OpenLintV1Draft)
+			require.NoError(t, err)
+			rs = BuildDefaultRuleSets().GenerateRuleSetFromSuppliedRuleSet(rs)
+			require.ErrorContains(t, rs.LoadError(), "unknown alias: #Subject")
+		})
+	}
+}
+
+func TestOpenLintMatchingOverridesShareAliasValues(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{"rules.yaml": `aliases: {Subject: ['$.info'], Other: ['$.old']}
+rules:
+  retained: {given: '#Subject', then: {function: falsy}}
+  changed: {given: '$', then: {function: truthy}}
+overrides:
+  - files: ['*.yaml']
+    aliases: {Subject: ['$.first'], Other: ['$.updated']}
+    rules:
+      changed: {given: '#Subject', then: {function: truthy}}
+  - files: ['api.yaml']
+    aliases: {Subject: ['$.last']}
+    rules:
+      retained: error
+      added: {given: '#Other.title', then: {function: truthy}}
+  - files: ['other.yaml']
+    aliases: {Subject: ['$.unmatched']}
+    rules: {}
+`})
+	for file, expected := range map[string]string{"api.yaml": "$.last", "one.yaml": "$.first", "other.yaml": "$.unmatched"} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+			view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, file), nil)
+			require.NoError(t, err)
+			require.Equal(t, []string{expected}, view.Rules["changed"].Given)
+			require.Equal(t, []string{"$.info"}, view.Rules["retained"].Given)
+			if file == "api.yaml" {
+				require.Equal(t, []string{"$.updated.title"}, view.Rules["added"].Given)
+			} else {
+				require.NotContains(t, view.Rules, "added")
+			}
+			require.Equal(t, []string{"$.info"}, rs.Rules["retained"].Given)
+		})
+	}
+}
+
+func TestOpenLintOverrideWithoutRulesRebindsOnlyLocalSelectors(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{
+		"extended.yaml": `aliases: {Subject: ['$.extended']}
+rules:
+  local: {given: '#Subject', then: {function: truthy}}
+  inherited: {given: '#Subject', then: {function: truthy}}
+`,
+		"rules.yaml": `aliases: {Subject: ['$.own']}
+rules:
+  local: {given: '#Subject.title', then: {function: truthy}}
+overrides:
+  - files: ['*.yaml']
+    extends: ./extended.yaml
+    aliases: {Subject: ['$.override']}
+  - files: ['second.yaml']
+    rules: {local: error}
+  - files: ['*.yaml#/info']
+    rules: {local: off}
+`,
+	})
+	for file, expected := range map[string]string{"first.yaml": "$.override.title", "second.yaml": "$.own.title"} {
+		view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, file), nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{expected}, view.Rules["local"].Given)
+		require.Equal(t, []string{"$.extended"}, view.Rules["inherited"].Given)
+	}
+}
+
+func TestOpenLintRawRuleSetCannotHideUnknownAlias(t *testing.T) {
+	raw, err := CreateRuleSetFromDataWithContract([]byte(`rules: {r: {given: '#Missing', then: {function: truthy}}}
+overrides:
+  - files: ['*.yaml']
+    rules: {r: {given: '$', then: {function: truthy}}}`), model.OpenLintV1Draft)
+	require.NoError(t, err)
+	path, err := filepath.Abs("api.yaml")
+	require.NoError(t, err)
+	_, err = raw.ForOpenLintDocument(context.Background(), path, nil)
+	require.ErrorContains(t, err, "unknown alias: #Missing")
+}
+
+func TestOpenLintRedefinitionKeepsFunctionBinding(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{
+		"base/rules.yaml": `functions: [check]
+rules: {r: {given: '$', then: {function: check}}}`,
+		"base/functions/check.js": "module.exports = () => [];",
+		"rules.yaml": `extends: ./base/rules.yaml
+aliases: {Subject: ['$.info']}
+rules: {r: {given: '#Subject', then: {function: check}}}`,
+	})
+	view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"$.info"}, view.Rules["r"].Given)
+	action := view.Rules["r"].Then.(map[string]any)
+	require.Equal(t, filepath.Join(dir, "base", "functions", "check.js"), action["function"])
+	require.Contains(t, view.Executable.Functions(), action["function"])
+}
+
+func BenchmarkOpenLintAliasScope(b *testing.B) {
+	for _, count := range []int{1, 32} {
+		b.Run(fmt.Sprintf("%d rules", count), func(b *testing.B) {
+			data := "aliases: {Subject: ['$.info'], Title: ['#Subject.title']}\nrules:\n"
+			for i := range count {
+				data += fmt.Sprintf("  r%d: {given: '#Title', then: {function: truthy}}\n", i)
+			}
+			data += "overrides:\n  - files: ['*.yaml']\n    aliases: {Subject: ['$.contact']}\n    rules: {extra: {given: '#Subject', then: {function: truthy}}}\n"
+			raw, err := CreateRuleSetFromDataWithContract([]byte(data), model.OpenLintV1Draft)
+			require.NoError(b, err)
+			rs := BuildDefaultRuleSets().GenerateRuleSetFromSuppliedRuleSet(raw)
+			require.NoError(b, rs.LoadError())
+			path, err := filepath.Abs("api.yaml")
+			require.NoError(b, err)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				prepared, err := rs.ForOpenLintDocument(context.Background(), path, nil)
+				if err != nil || len(prepared.Rules) != count+1 {
+					b.Fatalf("prepare document rules: %v", err)
+				}
+			}
+		})
 	}
 }
