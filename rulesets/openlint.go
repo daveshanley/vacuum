@@ -649,6 +649,8 @@ func (rs *RuleSet) prepareOpenLintParents(ctx context.Context, source string) er
 func (rs *RuleSet) applyOpenLintOverrides(ctx context.Context, source string) error {
 	var combined map[string]*ParsedAlias
 	var hasOverrideRules bool
+	inheritedPointers := rs.openLint.pointers
+	rs.openLint.pointers = nil
 	for _, override := range rs.openLint.Overrides {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -672,6 +674,7 @@ func (rs *RuleSet) applyOpenLintOverrides(ctx context.Context, source string) er
 		_, hasRules := raw["rules"]
 		hasOverrideRules = hasOverrideRules || hasRules
 		if !hasRules {
+			inheritedPointers = nil
 			raw["rules"] = map[string]any{}
 		}
 		data, err := json.Marshal(raw)
@@ -687,7 +690,7 @@ func (rs *RuleSet) applyOpenLintOverrides(ctx context.Context, source string) er
 		fragment.readLocalFile = rs.readLocalFile
 		if len(fragment.ParsedAliases) > 0 {
 			if combined == nil {
-				combined = make(map[string]*ParsedAlias, len(rs.ParsedAliases)+len(fragment.ParsedAliases))
+				combined = make(map[string]*ParsedAlias, max(len(rs.ParsedAliases), len(fragment.ParsedAliases)))
 				maps.Copy(combined, rs.ParsedAliases)
 			}
 			maps.Copy(combined, fragment.ParsedAliases)
@@ -709,7 +712,7 @@ func (rs *RuleSet) applyOpenLintOverrides(ctx context.Context, source string) er
 			if err := fragment.prepareOpenLintParents(ctx, source); err != nil {
 				return err
 			}
-			rs.openLint.pointers = append(rs.openLint.pointers, fragment.openLint.pointers...)
+			inheritedPointers = append(inheritedPointers, fragment.openLint.pointers...)
 		}
 		if hasRules {
 			fragment.RuleDefinitions = values
@@ -724,6 +727,9 @@ func (rs *RuleSet) applyOpenLintOverrides(ctx context.Context, source string) er
 			}
 		}
 	}
+	// Replacing a parent also drops its pointer severities. Direct pointer
+	// overrides still apply in their original order after inherited ones.
+	rs.openLint.pointers = append(inheritedPointers, rs.openLint.pointers...)
 	if len(rs.openLint.scopes) == 0 {
 		return nil
 	}

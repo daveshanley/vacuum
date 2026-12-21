@@ -258,6 +258,34 @@ overrides:
 	require.Len(t, view.openLint.pointers, 1)
 }
 
+func TestOpenLintReplacementDropsOnlyInheritedPointers(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{
+		"parent.yaml": `rules: {r: {given: '$', then: {function: truthy}}}
+overrides:
+  - files: ['*.yaml#/a']
+    rules: {r: off}`,
+		"rules.yaml": `rules: {}
+overrides:
+  - files: ['*.yaml']
+    extends: ./parent.yaml
+  - files: ['*.yaml#/b']
+    rules: {r: hint}
+  - files: ['replace.yaml']
+    extends: []
+  - files: ['*.yaml']
+    rules: {r: {given: '$', then: {function: falsy}}}
+  - files: ['*.yaml#/c']
+    rules: {r: error}`,
+	})
+	for file, want := range map[string]string{"keep.yaml": "off", "replace.yaml": "warn"} {
+		view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, file), nil)
+		require.NoError(t, err)
+		require.Equal(t, want, view.OpenLintSeverity("r", []string{"a"}, "warn"))
+		require.Equal(t, "hint", view.OpenLintSeverity("r", []string{"b"}, "warn"))
+		require.Equal(t, "error", view.OpenLintSeverity("r", []string{"c"}, "warn"))
+	}
+}
+
 func TestOpenLintOverrideRejectsEmptyAliasName(t *testing.T) {
 	raw, err := CreateRuleSetFromDataWithContract([]byte(`rules: {}
 overrides:
