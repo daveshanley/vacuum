@@ -37,6 +37,17 @@ type FixOption struct {
 	Selected    bool
 	Generated   bool // Value is a contextual suggestion that requires explicit selection.
 	Reason      string
+	// Pointer is the finding's JSON Pointer in the source. It is empty when the
+	// finding has no authored location, and such a finding accepts no proposal.
+	Pointer string
+}
+
+// FixProposal carries operations written outside vacuum for one finding of a
+// review. Paths are JSON Pointers into the source. Only add, replace and remove
+// are accepted. Index is the finding's FixOption.Index.
+type FixProposal struct {
+	Index      int
+	Operations []repair.Operation
 }
 
 // FixChoice includes one finding in a preview. Value supplies an edited value;
@@ -198,6 +209,9 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 		r.findings = append(r.findings, finding)
 		result := r.baseline.Results[finding.Index]
 		option := FixOption{Index: len(r.choices), Result: &result, Reason: declined[finding.Key()]}
+		if finding.Unavailable == "" {
+			option.Pointer = finding.Pointer
+		}
 		if target, ok := available[finding.Key()]; ok {
 			option.Available = true
 			option.Generated = target.Code == "reviewed-proposal"
@@ -304,10 +318,76 @@ func (r *FixReview) PreviewOutput(choices []FixChoice, output FixOutputOptions) 
 	if err != nil {
 		return nil, err
 	}
-	options, cancel := repairRunOptions(&r.options)
-	defer cancel()
 	// This exact proposal was derived from the user's selected providers and
 	// supplied values; no arbitrary patch operations are accepted by this API.
+	indexes := make([]int, len(choices))
+	for i, choice := range choices {
+		indexes[i] = choice.Index
+	}
+	return r.previewPlan(plan, indexes, output)
+}
+
+// PreviewProposals verifies operations written outside vacuum, such as by an
+// editor or another program, against the findings they claim to resolve. The
+// candidate passes every gate a built-in repair passes: each named finding must
+// be resolved, and no diagnostic, integrity defect, external input or change to
+// an inline ignore directive may be introduced. vacuum does not judge how the
+// operations were produced or whether their values are true. Like Preview, it
+// writes nothing and grants no write authority. A proposal cannot carry policy
+// values or name a finding outside this review.
+func (r *FixReview) PreviewProposals(proposals []FixProposal, output FixOutputOptions) (*FixPreview, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.baseline == nil {
+		return nil, fmt.Errorf("fix review is closed")
+	}
+	if len(proposals) == 0 {
+		return nil, fmt.Errorf("supply at least one proposal")
+	}
+	plan := repair.NewPlan(r.execution.SpecFileName, r.execution.Spec)
+	plan.Sources = r.proposal.Sources
+	indexes := make([]int, 0, len(proposals))
+	seen := make(map[int]bool, len(proposals))
+	targets := make(map[string]bool, len(proposals))
+	for _, proposal := range proposals {
+		if proposal.Index < 0 || proposal.Index >= len(r.findings) || seen[proposal.Index] {
+			return nil, fmt.Errorf("invalid or repeated proposal %d", proposal.Index)
+		}
+		seen[proposal.Index] = true
+		finding := r.findings[proposal.Index]
+		if finding.Unavailable != "" {
+			return nil, fmt.Errorf("finding has no authored location: %s", finding.Unavailable)
+		}
+		if len(proposal.Operations) == 0 {
+			return nil, fmt.Errorf("proposal %d has no operations", proposal.Index)
+		}
+		for _, operation := range proposal.Operations {
+			if operation.Op != "add" && operation.Op != "replace" && operation.Op != "remove" {
+				return nil, fmt.Errorf("unsupported proposal operation %q", operation.Op)
+			}
+			if !strings.HasPrefix(operation.Path, "/") {
+				return nil, fmt.Errorf("proposal path must be a JSON Pointer below the document root: %q", operation.Path)
+			}
+			if operation.Op != "remove" && !json.Valid(operation.Value) {
+				return nil, fmt.Errorf("proposal value must be valid JSON at %s", operation.Path)
+			}
+		}
+		indexes = append(indexes, proposal.Index)
+		plan.Operations = append(plan.Operations, proposal.Operations...)
+		// Findings that share an authored diagnostic are one target.
+		if key := finding.Key(); !targets[key] {
+			targets[key] = true
+			plan.Targets = append(plan.Targets, repair.Target{RuleID: finding.RuleID, Code: "supplied-operations", Pointer: finding.Pointer, DiagnosticCode: finding.Code})
+		}
+	}
+	return r.previewPlan(plan, indexes, output)
+}
+
+// previewPlan verifies one complete plan for the findings at indexes. The
+// caller holds r.mu.
+func (r *FixReview) previewPlan(plan repair.Plan, indexes []int, output FixOutputOptions) (*FixPreview, error) {
+	options, cancel := repairRunOptions(&r.options)
+	defer cancel()
 	candidateOutput := output
 	if output.Overlay {
 		if output.BundleMode != "" && output.BundleMode != "keep" {
@@ -326,15 +406,14 @@ func (r *FixReview) PreviewOutput(choices []FixChoice, output FixOutputOptions) 
 			for _, target := range remaining.targets {
 				targets[target.Key()] = true
 			}
-			var indexes []int
-			for _, choice := range choices {
-				finding := r.findings[choice.Index]
-				if targets[finding.Key()] {
-					indexes = append(indexes, choice.Index)
+			var unresolved []int
+			for _, index := range indexes {
+				if targets[r.findings[index].Key()] {
+					unresolved = append(unresolved, index)
 				}
 			}
-			if len(indexes) > 0 {
-				return nil, &FixSelectionError{Indexes: indexes, Err: err}
+			if len(unresolved) > 0 {
+				return nil, &FixSelectionError{Indexes: unresolved, Err: err}
 			}
 		}
 		return nil, err

@@ -238,6 +238,32 @@ and reordering. Parsing is limited to 64 MiB and depth 256. A repair batch has
 at most 10,000 patch operations and a cumulative copied-node budget of 256 MiB.
 These limits are not a bound on total process memory.
 
+## Verify edits written elsewhere
+
+Library callers can put their own edits through the same checks as built-in
+repairs. `FixReview.Options` lists every finding with its JSON Pointer.
+`FixReview.PreviewProposals` takes `add`, `replace` and `remove` operations
+for chosen findings and returns the same verified preview as `Preview`: the
+candidate, remaining findings, contract impact and an optional overlay. Each
+named finding must be resolved, and the edit may not introduce a diagnostic, an
+integrity defect, an external input or a change to an inline ignore directive.
+
+```go
+review, err := autofix.NewFixReview(execution, options)
+option := review.Options()[0] // a finding with no built-in fix
+preview, err := review.PreviewProposals([]autofix.FixProposal{{
+	Index: option.Index,
+	Operations: []repair.Operation{{
+		Op: "add", Path: option.Pointer + "/400",
+		Value: json.RawMessage(`{"description":"The request was not understood."}`),
+	}},
+}}, autofix.FixOutputOptions{})
+```
+
+Vacuum checks the result, not the source of the edit or whether a written
+value is true. A preview writes nothing. The CLI and dashboard do not accept
+supplied operations.
+
 For custom Go callback setup and its in-place mutation contract, see
 [Auto-fixing rule violations](README.md#auto-fixing-rule-violations).
 
