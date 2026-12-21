@@ -51,6 +51,7 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 
+			contract := ruleContract(cmd)
 			stdIn, _ := cmd.Flags().GetBool("stdin")
 			stdOut, _ := cmd.Flags().GetBool("stdout")
 			noStyleFlag, _ := cmd.Flags().GetBool("no-style")
@@ -191,7 +192,7 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 				}
 
 				var rsErr error
-				selectedRS, rsErr = BuildRuleSetFromUserSuppliedLocationWithContract(rulesetFlag, defaultRuleSets, remoteFlag, httpClient, ruleContract(cmd))
+				selectedRS, rsErr = BuildRuleSetFromUserSuppliedLocationWithContract(rulesetFlag, defaultRuleSets, remoteFlag, httpClient, contract)
 				if rsErr != nil {
 					tui.RenderErrorString("Unable to load ruleset '%s': %s", rulesetFlag, rsErr.Error())
 					return rsErr
@@ -304,7 +305,7 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 					}
 				}
 
-				executionOptions := newMotorExecutionOptions(resolveAllRefsFlag, nestedRefsDocContextFlag, ruleContract(cmd))
+				executionOptions := newMotorExecutionOptions(resolveAllRefsFlag, nestedRefsDocContextFlag, contract)
 				ruleset := motor.ApplyRulesToRuleSetWithOptions(&motor.RuleSetExecution{
 					RuleSet:                         selectedRSForFile,
 					Spec:                            specBytes,
@@ -416,6 +417,8 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 				var source string
 				if stdIn {
 					source = "stdin"
+				} else if contract == model.OpenLintV1Draft {
+					source = resolvedSpecPath
 				} else {
 					source = specFile
 					// Make the path relative to current working directory for consistency
