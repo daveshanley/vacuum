@@ -140,6 +140,23 @@ func TestSchemaCommand_FolderDefaultsToJSONAndYAML(t *testing.T) {
 	assert.NotContains(t, paths, filepath.Join(dir, "schema.not-json"))
 }
 
+func TestSchemaCommand_UnicodeGlobPatterns(t *testing.T) {
+	t.Chdir(t.TempDir())
+	dir := filepath.Join("schemas", "nested")
+	want := filepath.Join(dir, "注文.json")
+	writeTestFile(t, want, `{}`)
+	writeTestFile(t, filepath.Join(dir, "注文.yaml"), `{}`)
+	writeTestFile(t, filepath.Join(dir, "other.json"), `{}`)
+
+	files, err := schemaFilesFromGlobs([]string{"schemas/**/注文.json"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{want}, files)
+
+	files, err = schemaFilesFromFolder("schemas", []string{"**/注?.*"}, []string{"**/注文.yaml"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{want}, files)
+}
+
 func TestSchemaCommand_FolderIncludeAllowsArbitraryExtension(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "schema.not-json"), `
