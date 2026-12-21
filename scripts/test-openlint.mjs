@@ -8,13 +8,13 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const cache = join(root, '.cache', 'openlint');
-const conformanceRevision = '0714e478a99b271486c93e10a327db4564170f61';
-const specRevision = '066003d95e23656a0525d8da96d925d1d6c86ea4';
-const matcherCorrection = 'range-endpoints-v2';
+const conformanceRevision = '8bbb2056517deeaf263be26ab99974a6fa8c8e28';
+const specRevision = '9fbc9504382097a1c012b5dde18ed50ef8e0c574';
+const specCount = 274;
+const interopCount = 14;
 mkdirSync(cache, { recursive: true });
 function command(executable, args, cwd = root) {
   return execFileSync(executable, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
@@ -39,7 +39,7 @@ const dirty = Boolean(command('git', ['status', '--porcelain']));
 const version = `0.0.0-openlint.${head.slice(0, 12)}${dirty ? '.dirty' : ''}`;
 command('go', ['build', '-ldflags', `-X main.version=${version} -X main.commit=${head}`, '-o', join(bin, 'vacuum'), '.']);
 writeFileSync(join(cache, 'build.json'), JSON.stringify({
-  head, dirty, version, specRevision, conformanceRevision, matcherCorrection,
+  head, dirty, version, specRevision, conformanceRevision,
   binarySHA256: createHash('sha256').update(readFileSync(join(bin, 'vacuum'))).digest('hex'),
 }, null, 2) + '\n');
 let runner = readFileSync(join(suite, 'run.mjs'), 'utf8');
@@ -47,59 +47,38 @@ function replace(before, after) {
   if (!runner.includes(before)) throw new Error(`Pinned runner changed: ${before}`);
   runner = runner.replace(before, after);
 }
-// Keep every upstream fixture unchanged. The pinned matcher compares an entire
-// range even when the fixture asserts only start. The draft requires an end too.
-// Compare every stated endpoint; do not discard correct ends to satisfy the test.
-// Remove this correction when the pinned upstream runner includes the fix.
-replace('    } else if (JSON.stringify(v) !== JSON.stringify(act[k])) {', `    } else if (k === "range") {
-      // The draft requires both endpoints. Fixtures may assert only one.
-      for (const end of ["start", "end"]) {
-        const pos = act.range?.[end];
-        if (!Number.isInteger(pos?.line) || pos.line < 0 ||
-            !Number.isInteger(pos?.character) || pos.character < 0) return false;
-        if (v[end] && (v[end].line !== pos.line || v[end].character !== pos.character)) return false;
-      }
-    } else if (JSON.stringify(v) !== JSON.stringify(act[k])) {`);
-
-// Exercise the corrected runner function itself before running the suite.
-const matcherSource = runner.match(/function matches\(exp, act, ctx\) \{[\s\S]*?\n\}/)?.[0];
-assert.ok(matcherSource, 'Pinned range matcher function was not found');
-const matches = runInNewContext(`${matcherSource}\nmatches`);
-const start = { line: 0, character: 0 };
-const end = { line: 1, character: 16 };
-const actual = { code: 'root-falsy', range: { start, end } };
-assert.equal(matches({ range: { start } }, actual, {}), true, 'allow an additional end');
-assert.equal(matches({ range: { start, end } }, actual, {}), true, 'match both endpoints');
-assert.equal(matches({ range: { start: end } }, actual, {}), false, 'reject a wrong start');
-assert.equal(matches({ range: { start } }, { range: { end } }, {}), false, 'reject a missing start');
-assert.equal(matches({ range: { start } }, {}, {}), false, 'reject a missing range');
-assert.equal(matches({ range: { start, end } }, { range: { start } }, {}), false, 'reject a missing asserted end');
-assert.equal(matches({ range: { start, end: start } }, actual, {}), false, 'reject a wrong asserted end');
-assert.equal(matches({ range: { start } }, { range: { start } }, {}), false, 'require the unasserted end');
-assert.equal(matches({ range: { start } }, { range: { start, end: { line: 1, character: -1 } } }, {}), false, 'reject an invalid end');
-assert.equal(matches({ code: 'wrong', range: { start } }, actual, {}), false, 'retain other result checks');
-console.log(`Local matcher correction: ${matcherCorrection}. Original fixtures unchanged; endpoint regression checks passed.`);
-
-// Adapt the selected tool, invocation flag, worker count and output destination.
+// Limit the dashboard run to this build. Keep the upstream adapter and matcher intact.
 replace('const tools = Object.keys(adapters);', 'const tools = ["vacuum"];');
-replace('["spectral-report", "-r", ruleset, document, file]', '["spectral-report", "--openlint", "-r", ruleset, document, file]');
-replace('    if (/failed to parse specification/.test(err)) throw new Unsupported("only lints OpenAPI documents");\n', '');
 replace('Math.max(2, cpus().length)', '4');
-runner = runner.replaceAll('results/matrix.', 'results/vacuum-openlint.');
+const cases = join(spec, 'v1/conformance');
+const env = { ...process.env, VACUUM_NO_UPDATE_CHECK: 'true' };
 const temporary = join(suite, `.vacuum-runner-${process.pid}.mjs`);
 try {
   writeFileSync(temporary, runner);
-  execFileSync(process.execPath, [temporary, '--bin', bin, '--spec', join(spec, 'v1/conformance')], {
-    cwd: suite, stdio: 'inherit', env: { ...process.env, VACUUM_NO_UPDATE_CHECK: 'true' },
+  execFileSync(process.execPath, [temporary, '--bin', bin, '--spec', cases], {
+    cwd: suite, stdio: 'inherit', env,
   });
 } finally {
   if (existsSync(temporary)) unlinkSync(temporary);
 }
-const result = JSON.parse(readFileSync(join(suite, 'results/vacuum-openlint.json'), 'utf8'));
-if (result.suites.spec.length !== 240 || result.suites.interop.length !== 14) throw new Error('Pinned case count changed');
+const matrix = join(suite, 'results/matrix.json');
+const result = JSON.parse(readFileSync(matrix, 'utf8'));
+assert.equal(result.suites.spec.length, specCount);
+assert.equal(result.suites.interop.length, interopCount);
 const failures = Object.entries(result.suites).flatMap(([name, cases]) => cases
   .filter(c => c.results.vacuum?.status !== 'exact')
   .map(c => `${name}/${c.id}: ${c.results.vacuum?.status ?? 'missing'}`));
-if (failures.length) throw new Error(`${failures.length}/254 cases are not exact:\n${failures.join('\n')}`);
-console.log(`254/254 exact. Spec ${specRevision}; runner ${conformanceRevision}; local matcher correction ${matcherCorrection}.`);
-console.log(`Results: ${join(suite, 'results/vacuum-openlint.json')}`);
+if (failures.length) throw new Error(`${failures.length} cases are not exact:\n${failures.join('\n')}`);
+console.log(`Dashboard exact matches include ${specCount} spec and ${interopCount} interop cases. See ${matrix}`);
+
+// The standalone runner checks the full source path on stdout. Omitting a
+// registry makes every case mandatory, including proposed requirements.
+const report = join(cache, 'standalone.json');
+execFileSync(process.execPath, [
+  join(suite, 'bin/openlint-conformance.mjs'), cases,
+  '--linter', './vacuum spectral-report --openlint --stdout -r {ruleset} {document}',
+  '--json', report,
+], { cwd: bin, stdio: 'inherit', env });
+const standalone = JSON.parse(readFileSync(report, 'utf8'));
+assert.equal(standalone.summary.pass, specCount);
+console.log(`Standalone passed all ${specCount} cases. See ${report}`);

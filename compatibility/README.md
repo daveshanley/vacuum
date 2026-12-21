@@ -1,21 +1,23 @@
 # Ruleset compatibility
 
-Run the complete pinned OpenLint suite against the current source build:
+Run both pinned OpenLint checks against the current source build.
 
 ```sh
 GOWORK=off node scripts/test-openlint.mjs
 ```
 
-This requires Go, Node and Git. The first run downloads the pinned sources into
-`.cache/openlint`. It runs all 240 specification cases and 14 interop cases
-through `spectral-report --openlint`. The fixtures are unchanged. The local
-matcher requires both range endpoints and checks each position the fixture
-specifies. All 254 cases must match exactly. The command prints the path to the
-JSON report.
+This requires Go, Node 20 or later and Git. The first run downloads the pinned
+sources into `.cache/openlint`. Both checks run `spectral-report --openlint`
+with the upstream fixtures and matchers.
 
-The suite tests the OpenLint v1 draft at
-`066003d95e23656a0525d8da96d925d1d6c86ea4`. The runner is pinned at
-`0714e478a99b271486c93e10a327db4564170f61`. This is a draft, not a final standard.
+- The dashboard runner reads report files. It requires exact matches for all
+  274 specification cases and 14 interoperability cases.
+- The standalone runner reads stdout and checks full source paths. CI omits
+  the registry so all 274 cases must pass, including proposed requirements.
+
+The script prints the paths to both JSON reports. It uses the OpenLint v1
+draft at [9fbc950](https://github.com/openlint/spec/tree/9fbc9504382097a1c012b5dde18ed50ef8e0c574)
+and the runner at [8bbb205](https://github.com/openlint/conformance/tree/8bbb2056517deeaf263be26ab99974a6fa8c8e28).
 
 ## Native behavior
 
