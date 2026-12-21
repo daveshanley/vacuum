@@ -575,11 +575,23 @@ func (rs *RuleSet) HasOpenLintOverrides() bool {
 // ForOpenLintDocument prepares an isolated rule set for a source document.
 // Loading-time definitions remain immutable across concurrent invocations.
 func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detect func([]string) map[string]bool) (*RuleSet, error) {
-	if rs == nil {
-		return nil, nil
-	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	result, err := rs.prepareOpenLintDocument(ctx, source, detect)
+	if err != nil || result == nil || result.openLint == nil {
+		return result, err
+	}
+	// The outer executable collects functions from every parent and override.
+	if err := result.prepareOpenLintFunctions(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (rs *RuleSet) prepareOpenLintDocument(ctx context.Context, source string, detect func([]string) map[string]bool) (*RuleSet, error) {
+	if rs == nil {
+		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -626,9 +638,6 @@ func (rs *RuleSet) ForOpenLintDocument(ctx context.Context, source string, detec
 	if err := result.renderOpenLintRules(matches, false); err != nil {
 		return nil, err
 	}
-	if err := result.prepareOpenLintFunctions(ctx); err != nil {
-		return nil, err
-	}
 	return result, nil
 }
 
@@ -636,7 +645,7 @@ func (rs *RuleSet) prepareOpenLintParents(ctx context.Context, source string) er
 	parents := rs.openLintParents
 	rs.openLintParents = nil
 	for _, parent := range parents {
-		prepared, err := parent.ForOpenLintDocument(ctx, source, nil)
+		prepared, err := parent.prepareOpenLintDocument(ctx, source, nil)
 		if err != nil {
 			return err
 		}
