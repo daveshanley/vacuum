@@ -61,6 +61,10 @@ overrides:
 			require.NoError(t, os.WriteFile(path, []byte(data), 0600))
 			rs, err := LoadLocalRuleSetWithContract(context.Background(), path, model.OpenLintV1Draft)
 			require.NoError(t, err)
+			if name == "other override only" {
+				_, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+				require.ErrorContains(t, err, "unknown alias: #Subject")
+			}
 			rs = BuildDefaultRuleSets().GenerateRuleSetFromSuppliedRuleSet(rs)
 			require.ErrorContains(t, rs.LoadError(), "unknown alias: #Subject")
 		})
@@ -129,6 +133,62 @@ overrides:
 		require.Equal(t, []string{expected}, view.Rules["local"].Given)
 		require.Equal(t, []string{"$.extended"}, view.Rules["inherited"].Given)
 	}
+}
+
+func TestOpenLintOverrideReplacesInheritedProperties(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{
+		"old.yaml": `rules:
+  r: {given: '$', then: {function: truthy}, severity: off, message: old}
+  other: {given: '$', then: {function: truthy}, recommended: false}`,
+		"new.yaml": `rules:
+  r: {given: '$', then: {function: truthy}, severity: error, message: new}`,
+		"rules.yaml": `extends: ./old.yaml
+aliases: {Subject: ['$.info']}
+rules:
+  r: {given: '#Subject.title', then: {function: falsy}}
+  other: {given: '#Subject', then: {function: truthy}}
+overrides:
+  - files: ['api.yaml']
+    aliases: {Title: ['#Subject.title']}
+    rules: {earlier: {given: '#Title', then: {function: truthy}}}
+  - files: ['*.yaml']
+    extends: ./new.yaml
+    aliases: {Subject: ['$.contact']}`,
+	})
+	view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+	require.NoError(t, err)
+	require.Contains(t, view.Rules, "r")
+	require.Equal(t, "error", view.Rules["r"].Severity)
+	require.Equal(t, "new", view.Rules["r"].Message)
+	require.Equal(t, []string{"$.info.title"}, view.Rules["r"].Given)
+	require.Equal(t, "falsy", view.Rules["r"].Then.(map[string]any)["function"])
+	require.Contains(t, view.Rules, "other")
+	require.Contains(t, view.Rules, "earlier")
+	require.Equal(t, []string{"$.contact.title"}, view.Rules["earlier"].Given)
+	require.Empty(t, rs.Rules)
+}
+
+func TestOpenLintCombinedAliasesRejectCycle(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{"rules.yaml": `aliases: {Subject: ['$.info'], Title: ['#Subject.title']}
+rules: {}
+overrides:
+  - files: ['api.yaml']
+    aliases: {Subject: ['#Title']}
+    rules: {}`})
+	_, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+	require.ErrorContains(t, err, "circular")
+	_, err = rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "other.yaml"), nil)
+	require.NoError(t, err)
+}
+
+func TestOpenLintValidatesEveryAliasTarget(t *testing.T) {
+	_, err := CreateRuleSetFromDataWithContract([]byte(`aliases:
+  Subject:
+    targets:
+      - {formats: [oas2], given: ['#Missing']}
+      - {formats: [oas3], given: ['$.info']}
+rules: {}`), model.OpenLintV1Draft)
+	require.ErrorContains(t, err, "unknown alias reference: #Missing")
 }
 
 func TestOpenLintRawRuleSetCannotHideUnknownAlias(t *testing.T) {
