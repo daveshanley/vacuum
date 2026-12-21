@@ -380,6 +380,25 @@ rules: {r: {given: '#Subject', then: {function: check}}}`,
 	require.Contains(t, view.Executable.Functions(), action["function"])
 }
 
+func TestOpenLintOverrideInitializesFunctionsOnce(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{
+		"rules.yaml":         "rules: {}\noverrides: [{files: ['*.yaml'], extends: ./base.yaml}]",
+		"base.yaml":          "functions: [check]\nrules: {r: {given: '$', then: {function: check}}}",
+		"functions/check.js": "module.exports = () => [];",
+	})
+	reads := 0
+	rs.readLocalFile = func(name string) ([]byte, error) {
+		if filepath.Base(name) == "check.js" {
+			reads++
+		}
+		return os.ReadFile(name)
+	}
+	view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, reads)
+	require.Contains(t, view.Executable.Functions(), view.Rules["r"].Then.(map[string]any)["function"])
+}
+
 func BenchmarkOpenLintAliasScope(b *testing.B) {
 	for _, count := range []int{1, 32} {
 		b.Run(fmt.Sprintf("%d rules", count), func(b *testing.B) {
