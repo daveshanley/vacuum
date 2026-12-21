@@ -211,6 +211,63 @@ overrides:
 	}
 }
 
+func TestOpenLintOverridesCheckShorthandsInOrder(t *testing.T) {
+	for _, name := range []string{"a", "b"} {
+		rs, dir := loadOpenLintTestSet(t, map[string]string{
+			"a.yaml": "rules: {a: {given: '$', then: {function: truthy}}}",
+			"b.yaml": "rules: {b: {given: '$', then: {function: truthy}}}",
+			"rules.yaml": fmt.Sprintf(`extends: ./a.yaml
+rules: {}
+overrides:
+  - files: ['*.yaml']
+    rules: {%s: error}
+  - files: ['*.yaml']
+    extends: ./b.yaml`, name),
+		})
+		view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+		if name == "b" {
+			require.ErrorContains(t, err, "is not defined")
+			continue
+		}
+		require.NoError(t, err)
+		require.NotContains(t, view.Rules, "a")
+		require.Equal(t, "warn", view.Rules["b"].Severity)
+	}
+}
+
+func TestOpenLintOverridePreparesNestedParents(t *testing.T) {
+	rs, dir := loadOpenLintTestSet(t, map[string]string{
+		"rules.yaml": `rules: {}
+overrides:
+  - files: ['*.yaml']
+    extends: ./middle.yaml`,
+		"middle.yaml": `aliases: {A: ['$.info']}
+rules: {r: {given: '#A', then: {function: truthy}}}
+overrides:
+  - files: ['api.yaml']
+    extends: ./base.yaml
+    aliases: {A: ['$.contact']}
+  - files: ['api.yaml#/contact']
+    rules: {r: off}`,
+		"base.yaml": "rules: {base: {given: '$.license', then: {function: truthy}}}",
+	})
+	view, err := rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "api.yaml"), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"$.contact"}, view.Rules["r"].Given)
+	require.Contains(t, view.Rules, "base")
+	require.Len(t, view.openLint.pointers, 1)
+}
+
+func TestOpenLintOverrideRejectsEmptyAliasName(t *testing.T) {
+	raw, err := CreateRuleSetFromDataWithContract([]byte(`rules: {}
+overrides:
+  - files: ['never.yaml']
+    rules: {r: {given: '#.title', then: {function: truthy}}}`), model.OpenLintV1Draft)
+	require.NoError(t, err)
+	rs := BuildDefaultRuleSets().GenerateRuleSetFromSuppliedRuleSet(raw)
+	require.ErrorContains(t, rs.LoadError(), "unknown alias")
+}
+
 func TestOpenLintOverrideCannotHideInvalidAlias(t *testing.T) {
 	raw, err := CreateRuleSetFromDataWithContract([]byte(`rules: {}
 overrides:
@@ -239,6 +296,21 @@ overrides:
 	require.ErrorContains(t, err, "circular")
 	_, err = rs.ForOpenLintDocument(context.Background(), filepath.Join(dir, "other.yaml"), nil)
 	require.NoError(t, err)
+}
+
+func TestOpenLintValidatesScopedAliasChain(t *testing.T) {
+	aliases := map[string]*ParsedAlias{"A0": {Simple: SimpleAlias{"$.info"}}}
+	for i := 1; i <= 32; i++ {
+		path := []string{fmt.Sprintf("#A%d", i-1)}
+		aliases[fmt.Sprintf("A%d", i)] = &ParsedAlias{Targeted: &TargetedAlias{Targets: []AliasTarget{
+			{Formats: []string{"oas2"}, Given: path},
+			{Formats: []string{"oas3"}, Given: path},
+		}}}
+	}
+	require.NoError(t, validateOpenLintAliases(aliases))
+	paths, err := openLintAliases(aliases, map[string]bool{"oas3": true})
+	require.NoError(t, err)
+	require.Equal(t, []string{"$.info"}, paths["A32"])
 }
 
 func TestOpenLintValidatesEveryAliasTarget(t *testing.T) {
