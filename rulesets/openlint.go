@@ -53,6 +53,8 @@ type openLintRule struct {
 	properties map[string]any
 	enabled    bool
 	owner      *RuleSet
+	// A redefinition supplies its own selector. Shorthands keep the selector's scope.
+	givenScope *RuleSet
 }
 
 func createOpenLintRuleSet(data []byte) (*RuleSet, error) {
@@ -221,6 +223,7 @@ func (rs *RuleSet) compileOpenLintRules(matches map[string]bool) error {
 				for k, v := range rule.properties {
 					previous.properties[k] = v
 				}
+				previous.givenScope = rule.givenScope
 				previous.enabled = rule.enabled
 				definitions[name] = previous
 			} else {
@@ -240,6 +243,8 @@ func (rs *RuleSet) renderOpenLintRules(matches map[string]bool, includeDisabled 
 	definitions := rs.openLintRules
 	rs.FormatMatches = maps.Clone(matches)
 	rs.Rules = map[string]*model.Rule{}
+	// Format matches are document-specific. Share expansions only within this render.
+	expanded := make(map[*RuleSet]map[string][]string)
 	for name, definition := range definitions {
 		properties := maps.Clone(definition.properties)
 		if properties["given"] == nil || properties["then"] == nil {
@@ -272,9 +277,14 @@ func (rs *RuleSet) renderOpenLintRules(matches map[string]bool, includeDisabled 
 		}
 		rule.Id = name
 		rule.RuleCategory = model.RuleCategories[model.CategoryValidation]
-		aliases, err := openLintAliases(definition.owner.ParsedAliases, matches)
-		if err != nil {
-			return err
+		scope := definition.givenScope
+		aliases := expanded[scope]
+		if aliases == nil && len(scope.ParsedAliases) > 0 {
+			aliases, err = openLintAliases(scope.ParsedAliases, matches)
+			if err != nil {
+				return err
+			}
+			expanded[scope] = aliases
 		}
 		given, err := ExpandRuleGivenPaths(openLintGiven(rule.Given), aliases)
 		if err != nil {
@@ -371,6 +381,7 @@ func applyOpenLintDefinitions(definitions map[string]openLintRule, values map[st
 			if !exists {
 				previous = openLintRule{properties: map[string]any{}, owner: owner}
 			}
+			previous.givenScope = owner
 			previous.properties = maps.Clone(previous.properties)
 			for key, value := range properties {
 				previous.properties[key] = value
