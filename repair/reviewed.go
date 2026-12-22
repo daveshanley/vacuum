@@ -1136,9 +1136,24 @@ func reviewedPropertyRename(root *yaml.Node, nodes map[string]*yaml.Node, f Find
 	if len(parts) < 2 || parts[len(parts)-2] != "properties" {
 		return nil, "schema property source required"
 	}
+	// A rename follows references to find what else is written in the old name, so each must lead somewhere in
+	// this document. AsyncAPI keeps its data in places the migration does not read yet.
 	for path, node := range nodes {
-		if (strings.HasSuffix(path, "/$ref") || strings.HasSuffix(path, "/$dynamicRef") || strings.HasSuffix(path, "/$recursiveRef")) && node.Value != "" {
-			return nil, "property renaming requires a closed reference-free document"
+		referenced, _ := tokens(path)
+		if len(referenced) == 0 || node.Kind != yaml.ScalarNode || node.Value == "" || renameDataPath(referenced) {
+			continue
+		}
+		switch referenced[len(referenced)-1] {
+		case "$dynamicRef", "$recursiveRef":
+			return nil, renameNeedsLocalReferences
+		case "$ref":
+			pointer, err := url.PathUnescape(strings.TrimPrefix(node.Value, "#"))
+			if !strings.HasPrefix(node.Value, "#") || err != nil || nodes[pointer] == nil {
+				return nil, renameNeedsLocalReferences
+			}
+			if field(root, "asyncapi") != nil {
+				return nil, renameNeedsOpenAPI
+			}
 		}
 	}
 	old := parts[len(parts)-1]
@@ -1157,54 +1172,7 @@ func reviewedPropertyRename(root *yaml.Node, nodes map[string]*yaml.Node, f Find
 		return nil, "property has no supported camel-case conversion"
 	}
 	parentPath := f.Pointer[:strings.LastIndex(f.Pointer, "/")]
-	properties := nodes[parentPath]
-	if field(properties, value) != nil {
-		return nil, "normalized property already exists"
-	}
-	schemaPath := parentPath[:strings.LastIndex(parentPath, "/")]
-	schema := nodes[schemaPath]
-	// A nested rename also changes instances described by its ancestors. Only
-	// the immediate example is migrated below; other authored data or dependent
-	// constraints need a coordinated migration, not a local key rename.
-	for path := schemaPath; ; {
-		for _, key := range []string{"dependentRequired", "dependentSchemas", "dependencies", "allOf", "oneOf", "anyOf", "if", "then", "else", "discriminator", "propertyNames", "patternProperties", "example", "examples", "default", "const", "enum"} {
-			if path == schemaPath && key == "example" {
-				continue
-			}
-			if field(nodes[path], key) != nil {
-				return nil, "property has dependent constraints or data requiring coordinated migration"
-			}
-		}
-		i := strings.LastIndex(path, "/")
-		if i < 0 {
-			break
-		}
-		path = path[:i]
-	}
-	ops := []Operation{{Op: "move", From: f.Pointer, Path: parentPath + "/" + EscapeToken(value)}}
-	if required := field(schema, "required"); required != nil {
-		if required.Kind != yaml.SequenceNode {
-			return nil, "required must be an array"
-		}
-		for i, name := range required.Content {
-			if name.Tag == "!!str" && name.Value == old {
-				b, _ := json.Marshal(value)
-				ops = append(ops, Operation{Op: "replace", Path: schemaPath + "/required/" + strconv.Itoa(i), Value: b})
-			}
-		}
-	}
-	if example := field(schema, "example"); example != nil {
-		if example.Kind != yaml.MappingNode {
-			return nil, "example requires a coordinated migration"
-		}
-		if field(example, old) != nil {
-			if field(example, value) != nil {
-				return nil, "normalized example key already exists"
-			}
-			ops = append(ops, Operation{Op: "move", From: schemaPath + "/example/" + EscapeToken(old), Path: schemaPath + "/example/" + EscapeToken(value)})
-		}
-	}
-	return ops, ""
+	return reviewedCoordinatedRename(root, nodes, parentPath[:strings.LastIndex(parentPath, "/")], old, value)
 }
 
 func reviewedHTTPMethod(value string) bool {
