@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daveshanley/vacuum/functions/core"
 	"github.com/daveshanley/vacuum/model"
 	vacuumUtils "github.com/daveshanley/vacuum/utils"
 	"github.com/dlclark/regexp2/v2"
@@ -265,6 +266,9 @@ func (r oasSchemaRegexp) MatchString(value string) bool {
 func compileOASSchemaRegexp(pattern string) (jsonschema.Regexp, error) {
 	if rx, err := regexp.Compile(pattern); err == nil {
 		return rx, nil
+	}
+	if err := core.ValidateECMAScriptRegexpExtensions(pattern); err != nil {
+		return nil, err
 	}
 	rx, err := regexp2.Compile(pattern, regexp2.ECMAScript)
 	if err != nil {

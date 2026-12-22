@@ -745,6 +745,10 @@ func TestOASSchema_ECMAScriptPatterns(t *testing.T) {
 		for _, pattern := range []string{
 			`^P(?=\d)(\d+Y)?(\d+M)?(\d+D)?$`,
 			`^[a-z]{1,2048}$`,
+			`(?=[(?>])`,
+			`(?=\(\?#comment\))`,
+			`(?<name>a)\k<name>`,
+			`(?=a)\k<1>`,
 		} {
 			t.Run(version+" "+pattern, func(t *testing.T) {
 				res := runOASSchemaOnYAML(t, fmt.Sprintf(oasSchemaPatternDocument, version, pattern))
@@ -755,10 +759,20 @@ func TestOASSchema_ECMAScriptPatterns(t *testing.T) {
 }
 
 func TestOASSchema_InvalidPatternStillReported(t *testing.T) {
-	res := runOASSchemaOnYAML(t, fmt.Sprintf(oasSchemaPatternDocument, "3.0.3", `^[a-z`))
-	if assert.Len(t, res, 1) {
-		assert.Contains(t, res[0].Message, "/properties/value/pattern")
-		assert.Contains(t, res[0].Message, "invalid format")
+	for _, pattern := range []string{
+		`^[a-z`,
+		`(?>a)`,
+		`(?#comment)abc`,
+		`(?=a)(?i)a`,
+		`\k<1>(?<name>a)`,
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			res := runOASSchemaOnYAML(t, fmt.Sprintf(oasSchemaPatternDocument, "3.0.3", pattern))
+			if assert.Len(t, res, 1) {
+				assert.Contains(t, res[0].Message, "/properties/value/pattern")
+				assert.Contains(t, res[0].Message, "invalid format")
+			}
+		})
 	}
 }
 
