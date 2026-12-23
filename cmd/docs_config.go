@@ -23,6 +23,10 @@ type docsOptions struct {
 	openAPIRuleset                     string
 	asyncAPIRuleset                    string
 	buildMode                          string
+	mode                               string
+	siteTheme                          string
+	siteLayouts                        string
+	siteAppURL                         string
 	maxPools                           int
 	workersPerPool                     int
 	maxPatternRepeatBudget             int
@@ -38,10 +42,12 @@ type docsOptions struct {
 	noLogo                             bool
 	noFooter                           bool
 	disableExport                      bool
+	tryIt                              bool
 	includeSpec                        bool
 	noHTML                             bool
 	noLLM                              bool
 	noJSON                             bool
+	noGuides                           bool
 	noDiagnostics                      bool
 	publish                            bool
 	serve                              bool
@@ -63,6 +69,10 @@ func applyDocsConfigToOptions(cmd *cobra.Command, opts *docsOptions, fileConfig 
 	applyDocsStringFlag(cmd, "base-url", &opts.baseURL, fileConfig.BaseURL)
 	applyDocsStringFlag(cmd, "base-path", &opts.basePath, fileConfig.BasePath)
 	applyDocsStringFlag(cmd, "build-mode", &opts.buildMode, fileConfig.Build.Mode)
+	applyDocsStringFlag(cmd, "mode", &opts.mode, fileConfig.Site.Mode)
+	applyDocsStringFlag(cmd, "site-theme", &opts.siteTheme, fileConfig.Site.Theme)
+	opts.siteLayouts = fileConfig.Site.Layouts
+	opts.siteAppURL = fileConfig.Site.AppURL
 	applyDocsIntFlag(cmd, "max-pools", &opts.maxPools, fileConfig.Build.MaxPools)
 	applyDocsIntFlag(cmd, "workers-per-pool", &opts.workersPerPool, fileConfig.Build.WorkersPerPool)
 	applyDocsIntFlag(cmd, "max-pattern-repeat-budget", &opts.maxPatternRepeatBudget, fileConfig.Build.MaxPatternRepeatBudget)
@@ -77,6 +87,7 @@ func applyDocsConfigToOptions(cmd *cobra.Command, opts *docsOptions, fileConfig 
 	applyDocsStringFlag(cmd, "footer-content", &opts.footerContent, fileConfig.Footer.Content)
 	applyDocsBoolFlag(cmd, "no-logo", &opts.noLogo, fileConfig.NoLogo)
 	applyDocsBoolFlag(cmd, "disable-export", &opts.disableExport, fileConfig.DisableExport)
+	applyDocsBoolFlag(cmd, "try-it", &opts.tryIt, fileConfig.Site.TryIt)
 	applyDocsBoolFlag(cmd, "include-spec", &opts.includeSpec, fileConfig.IncludeSpec)
 	applyDocsBoolFlag(cmd, "no-html", &opts.noHTML, fileConfig.NoHTML)
 	applyDocsBoolFlag(cmd, "no-llm", &opts.noLLM, fileConfig.NoLLM)
