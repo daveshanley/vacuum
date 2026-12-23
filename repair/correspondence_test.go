@@ -33,3 +33,38 @@ func TestTraceChangesRejectsUnknownSequenceCorrespondence(t *testing.T) {
 	_, ok := mapping.OriginalPointer("/items/1")
 	require.False(t, ok, "unknown plugin shifts must not borrow another item's identity")
 }
+
+// A move to an absent sibling renames a key in place. Everything at or beneath it knows both names; a move
+// elsewhere, a reorder and an untouched key are not renames.
+func TestTraceChangesReportsKeyRenames(t *testing.T) {
+	source := []byte("pet:\n  properties:\n    pet_owner:\n      properties:\n        first_name: {type: string}\n    pet_tag: {type: string}\n    kept: {type: string}\nlist: [a, b]\nother: {}\n")
+	plan := NewPlan("test.yaml", source)
+	plan.Operations = []Operation{
+		{Op: "move", From: "/pet/properties/pet_owner/properties/first_name", Path: "/pet/properties/pet_owner/properties/firstName"},
+		{Op: "move", From: "/pet/properties/pet_owner", Path: "/pet/properties/owner"},
+		{Op: "move", From: "/pet/properties/owner", Path: "/pet/properties/petOwner"},
+		{Op: "move", From: "/pet/properties/pet_tag", Path: "/other/petTag"},
+		{Op: "move", From: "/list/1", Path: "/list/0"},
+	}
+	candidate, err := Apply("test.yaml", source, plan)
+	require.NoError(t, err)
+	mapping, err := TraceChanges(source, candidate, plan)
+	require.NoError(t, err)
+	owner, name := KeyRename{Old: "pet_owner", New: "petOwner"}, KeyRename{Old: "first_name", New: "firstName"}
+	require.Equal(t, []KeyRename{owner}, mapping.KeyRenames("/pet/properties/petOwner"))
+	require.Equal(t, []KeyRename{name, owner}, mapping.KeyRenames("/pet/properties/petOwner/properties/firstName/type"))
+	for _, pointer := range []string{"", "/pet", "/pet/properties", "/pet/properties/kept/type", "/other/petTag", "/list/0", "/pet/properties/pet_owner"} {
+		require.Empty(t, mapping.KeyRenames(pointer), pointer)
+	}
+	origin, ok := mapping.OriginalPointer("/pet/properties/petOwner/properties/firstName")
+	require.True(t, ok)
+	require.Equal(t, "/pet/properties/pet_owner/properties/first_name", origin)
+
+	// A key moved away and back has its authored name again.
+	plan.Operations = []Operation{{Op: "move", From: "/pet/properties/kept", Path: "/pet/properties/held"}, {Op: "move", From: "/pet/properties/held", Path: "/pet/properties/kept"}}
+	candidate, err = Apply("test.yaml", source, plan)
+	require.NoError(t, err)
+	mapping, err = TraceChanges(source, candidate, plan)
+	require.NoError(t, err)
+	require.Empty(t, mapping.KeyRenames("/pet/properties/kept/type"))
+}

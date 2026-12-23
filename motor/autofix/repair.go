@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/daveshanley/vacuum/motor"
 	"github.com/daveshanley/vacuum/motor/autofix/runtime"
@@ -203,6 +205,12 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 			r.Message = originalDiagnosticLines(r.Message, correspondence)
 		}
 		k := diagnosticIdentity(r)
+		if baseline[k] == 0 && afterFindings[i].Unavailable == "" {
+			// A diagnostic at a renamed key reads the new name. It is the original
+			// diagnostic when it is otherwise identical at the same authored place.
+			r.Message = originalDiagnosticNames(r.Message, correspondence.KeyRenames(afterFindings[i].Pointer))
+			k = diagnosticIdentity(r)
+		}
 		if baseline[k] == 0 {
 			return fail(fmt.Errorf("repair introduces diagnostic %s at %s", r.RuleId, r.Path))
 		}
@@ -490,6 +498,43 @@ func originalDiagnosticLines(message string, correspondence *repair.Corresponden
 		}
 		return part
 	})
+}
+
+// originalDiagnosticNames writes each renamed key as the author named it. Only
+// a whole name is translated: a longer word that contains the new name is not
+// the renamed key.
+func originalDiagnosticNames(message string, renames []repair.KeyRename) string {
+	for _, rename := range renames {
+		if rename.New == "" {
+			continue
+		}
+		var out strings.Builder
+		from := 0
+		for {
+			i := strings.Index(message[from:], rename.New)
+			if i < 0 {
+				break
+			}
+			start := from + i
+			end := start + len(rename.New)
+			before, _ := utf8.DecodeLastRuneInString(message[:start])
+			after, _ := utf8.DecodeRuneInString(message[end:])
+			out.WriteString(message[from:start])
+			if nameRune(before) || nameRune(after) {
+				out.WriteString(rename.New)
+			} else {
+				out.WriteString(rename.Old)
+			}
+			from = end
+		}
+		out.WriteString(message[from:])
+		message = out.String()
+	}
+	return message
+}
+
+func nameRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 // Resolver coordinates are presentation data. Canonical pointer and error text
