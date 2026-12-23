@@ -358,7 +358,7 @@ func compilePattern(pattern string, ctx model.RuleFunctionContext) (patternMatch
 	if err != nil {
 		return patternMatcher{}, err
 	}
-	if err := validateOpenLintPatternGroups(expression); err != nil {
+	if err := ValidateECMAScriptRegexpExtensions(expression); err != nil {
 		return patternMatcher{}, err
 	}
 	unicode := options&regexp2.Unicode != 0
@@ -421,13 +421,20 @@ func openLintPattern(pattern string) (string, regexp2.RegexOptions, bool, error)
 	return expression, options, sticky, nil
 }
 
-// regexp2 also accepts .NET groups in ECMAScript mode. Reject those extensions
-// before compilation, including groups after lookarounds and backreferences.
-func validateOpenLintPatternGroups(expression string) error {
+// ValidateECMAScriptRegexpExtensions rejects group and named reference syntax
+// that regexp2 accepts as extensions in ECMAScript mode. The compiler checks the
+// rest of the expression.
+func ValidateECMAScriptRegexpExtensions(expression string) error {
 	inClass := false
+	hasNamedGroup := false
+	numericReference := -1
 	for i := 0; i < len(expression); i++ {
 		switch expression[i] {
 		case '\\':
+			if !inClass && numericReference < 0 && i+3 < len(expression) &&
+				strings.HasPrefix(expression[i:], `\k<`) && expression[i+3] >= '0' && expression[i+3] <= '9' {
+				numericReference = i
+			}
 			i++
 		case '[':
 			inClass = true
@@ -455,6 +462,7 @@ func validateOpenLintPatternGroups(expression string) error {
 					return invalid()
 				}
 				// The compiler validates the capture name itself.
+				hasNamedGroup = true
 				i += 3 + end
 				continue
 			}
@@ -494,6 +502,11 @@ func validateOpenLintPatternGroups(expression string) error {
 				return invalid()
 			}
 		}
+	}
+	// Without a named capture, a pattern with no Unicode flag can use \k as
+	// an identity escape. With a named capture, \k must refer to an identifier.
+	if hasNamedGroup && numericReference >= 0 {
+		return fmt.Errorf("invalid JavaScript named reference at byte %d", numericReference)
 	}
 	return nil
 }
