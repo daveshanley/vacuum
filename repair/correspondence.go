@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/pb33f/go-yaml"
 	"strconv"
+	"strings"
 )
 
 // Correspondence maps surviving candidate locations to their authored source.
@@ -15,6 +16,27 @@ import (
 type Correspondence struct {
 	pointers map[string]string
 	lines    map[int]int
+	renames  map[string]KeyRename
+}
+
+// KeyRename is a mapping key a repair renamed in place: the name the author
+// wrote and the name the candidate has for the same member.
+type KeyRename struct {
+	Old, New string
+}
+
+// KeyRenames lists the renamed keys a candidate pointer sits at or beneath,
+// the nearest first. A diagnostic there can name the member by its new key
+// while remaining the diagnostic it was before the repair.
+func (c *Correspondence) KeyRenames(pointer string) []KeyRename {
+	var renames []KeyRename
+	for len(c.renames) > 0 && pointer != "" {
+		if rename, ok := c.renames[pointer]; ok {
+			renames = append(renames, rename)
+		}
+		pointer = pointer[:max(strings.LastIndex(pointer, "/"), 0)]
+	}
+	return renames
 }
 
 // OriginalPointer returns the source pointer for a surviving candidate node.
@@ -48,17 +70,34 @@ func TraceChanges(source, candidate []byte, plan Plan) (*Correspondence, error) 
 		}
 		parent.Content = append(parent.Content[:2*edit.Index], parent.Content[2*edit.Index+2:]...)
 	}
+	// A move to an absent sibling keeps the member's key node and changes its
+	// name. Remember the authored name of each key such a move renames.
+	authored := make(map[*yaml.Node]string)
 	for _, op := range plan.Operations {
+		var key *yaml.Node
+		var name string
+		if op.Op == "move" {
+			if parent, member, err := parentAt(root, op.From); err == nil && parent.Kind == yaml.MappingNode {
+				if i, ok := mapIndex(parent, member); ok {
+					key, name = parent.Content[i], member
+				}
+			}
+		}
 		root, err = applyOperation(root, op)
 		if err != nil {
 			return nil, err
+		}
+		if key != nil && key.Value != name {
+			if _, renamed := authored[key]; !renamed {
+				authored[key] = name
+			}
 		}
 	}
 	parsed, err := ParseDocument(candidate)
 	if err != nil {
 		return nil, err
 	}
-	c := &Correspondence{pointers: map[string]string{}, lines: map[int]int{}}
+	c := &Correspondence{pointers: map[string]string{}, lines: map[int]int{}, renames: map[string]KeyRename{}}
 	var walk func(*yaml.Node, *yaml.Node, string)
 	walk = func(old, current *yaml.Node, path string) {
 		if old == nil || current == nil || old.Kind != current.Kind {
@@ -84,6 +123,9 @@ func TraceChanges(source, candidate []byte, plan Plan) (*Correspondence, error) 
 			for i := 0; i+1 < len(current.Content); i += 2 {
 				if j, ok := fields[current.Content[i].Value]; ok {
 					p := path + "/" + EscapeToken(current.Content[i].Value)
+					if name, renamed := authored[old.Content[j]]; renamed && name != current.Content[i].Value {
+						c.renames[p] = KeyRename{Old: name, New: current.Content[i].Value}
+					}
 					walk(old.Content[j], current.Content[i], p)
 					walk(old.Content[j+1], current.Content[i+1], p)
 				}
