@@ -4,6 +4,7 @@
 package vacuum_report
 
 import (
+	"encoding/xml"
 	"strings"
 	"testing"
 	"time"
@@ -168,4 +169,33 @@ func TestBuildJUnitReport_BackwardsCompatibility(t *testing.T) {
 	// Original function should still treat warnings as failures for backwards compatibility
 	assert.Contains(t, output, `failures="1"`)
 	assert.Contains(t, output, `<failure message="This is a warning" type="WARN"`)
+}
+
+func TestBuildJUnitReport_EscapesFailureText(t *testing.T) {
+	message := "`<b>` & `]]>` do not match `^[^<>&]+$`"
+	path := "$.paths['/pets'].get.parameters[?(@.name == 'a' && @.in < 'b')]"
+	results := []model.RuleFunctionResult{
+		{
+			Rule:      &model.Rule{Id: "error-rule", Severity: model.SeverityError, RuleCategory: model.RuleCategories[model.CategoryInfo]},
+			Message:   message,
+			Path:      path,
+			StartNode: &yaml.Node{Line: 4, Column: 1},
+			EndNode:   &yaml.Node{Line: 4, Column: 10},
+		},
+	}
+
+	data := BuildJUnitReport(model.NewRuleResultSet(results), time.Now(), []string{"test.yaml"})
+
+	var report struct {
+		Failures []struct {
+			Message string `xml:"message,attr"`
+			Text    string `xml:",chardata"`
+		} `xml:"testsuite>testcase>failure"`
+	}
+	assert.NoError(t, xml.Unmarshal(data, &report))
+	assert.Len(t, report.Failures, 1)
+	assert.Equal(t, message, report.Failures[0].Message)
+	assert.Contains(t, report.Failures[0].Text, message)
+	assert.Contains(t, report.Failures[0].Text, "JSON Path: "+path)
+	assert.NotContains(t, string(data), "&#xA;")
 }
