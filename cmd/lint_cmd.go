@@ -486,6 +486,9 @@ func runLint(cmd *cobra.Command, args []string) (runErr error) {
 		if !knownCategory {
 			renderLintWarning(flags, "Category '%s' is unknown, all categories are being considered.", flags.CategoryFlag)
 		}
+		if len(cats) > 1 {
+			cats = resultSet.GetRuleCategories()
+		}
 		// filter results by category
 		for _, val := range cats {
 			categoryResults := resultSet.GetResultsByRuleCategory(val.Id)
@@ -499,7 +502,7 @@ func runLint(cmd *cobra.Command, args []string) (runErr error) {
 		}
 		resultSet.Results = filteredResults
 	} else {
-		cats = model.RuleCategoriesOrdered
+		cats = resultSet.GetRuleCategories()
 	}
 
 	resultSet.SortResultsByLineNumber()

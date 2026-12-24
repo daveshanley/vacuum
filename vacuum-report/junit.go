@@ -90,7 +90,7 @@ func BuildJUnitReportWithConfig(resultSet *model.RuleResultSet, t time.Time, arg
 	since := time.Since(t)
 	var suites []*TestSuite
 
-	var cats = model.RuleCategoriesOrdered
+	cats := resultSet.GetRuleCategories()
 
 	tmpl := `
 	{{ .Message }}

@@ -295,7 +295,7 @@ func runSchemaLint(cmd *cobra.Command, args []string) error {
 
 	renderFixedSummary(RenderSummaryOptions{
 		RuleResultSet:  resultSet,
-		RuleCategories: model.RuleCategoriesOrdered,
+		RuleCategories: resultSet.GetRuleCategories(),
 		Filename:       schemaSummaryName(inputs),
 		Silent:         flags.Silent,
 		NoStyle:        flags.NoStyle,

@@ -244,6 +244,9 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 			results := fr.results
 			if flags.CategoryFlag != "" {
 				categories, _ := resolveLintCategoryFlag(flags.CategoryFlag)
+				if len(categories) > 1 {
+					categories = model.NewRuleResultSetPointer(fr.results).GetRuleCategories()
+				}
 				results = nil
 				for _, r := range fr.results {
 					for _, category := range categories {
@@ -310,7 +313,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 			fmt.Print(fr.repairSummary)
 			RenderMarkdownSummary(RenderSummaryOptions{
 				RuleResultSet:  resultSet,
-				RuleCategories: model.RuleCategoriesOrdered,
+				RuleCategories: resultSet.GetRuleCategories(),
 				PipelineOutput: true,
 				Severity:       flags.FailSeverityFlag,
 				ReportStats:    stats,
@@ -383,7 +386,7 @@ func runMultipleFiles(cmd *cobra.Command, filesToLint []string) error {
 				resultSet.AddFixedResults(fr.fixedResults)
 				renderFixedSummary(RenderSummaryOptions{
 					RuleResultSet:  resultSet,
-					RuleCategories: model.RuleCategoriesOrdered,
+					RuleCategories: resultSet.GetRuleCategories(),
 					Statistics:     nil,
 					Filename:       fr.fileName,
 					Silent:         flags.SilentFlag,
