@@ -22,7 +22,7 @@ func freezeRepairSources(result *motor.RuleSetExecutionResult) (*runtime.Sources
 	}
 	source.Base = filepath.Dir(absolute)
 	hashes := make(map[string]string)
-	if !externalRepairInputs(e.CanonicalDocument) {
+	if !externalRepairInputs(e.CanonicalDocument, e.ExtractReferencesFromExtensions) {
 		return source, hashes, nil
 	}
 	if e.Arazzo != nil {

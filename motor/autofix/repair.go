@@ -166,7 +166,7 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 		}
 		e.RolodexFS = indexedSources
 	}
-	if !hasExternal && externalRepairBytes(candidate) {
+	if !hasExternal && externalRepairBytes(candidate, execution.ExtractReferencesFromExtensions) {
 		return nil, fmt.Errorf("repair cannot introduce external inputs")
 	}
 	after := motor.ApplyRulesToRuleSetWithOptions(e, options)
@@ -319,14 +319,19 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 	}
 	return findings, nil
 }
-func externalRepairBytes(data []byte) bool {
+func externalRepairBytes(data []byte, extensions bool) bool {
 	var root yaml.Node
 	if yaml.Unmarshal(data, &root) != nil {
 		return true
 	}
-	return externalRepairInputs(&root)
+	return externalRepairInputs(&root, extensions)
 }
-func externalRepairInputs(root *yaml.Node) bool {
+
+// externalRepairInputs reports references that leave the document. A reference
+// beneath an extension counts only when extensions is set: lint reads extension
+// references only with ExtractReferencesFromExtensions, so otherwise they are
+// authored data and not an input a repair could depend on.
+func externalRepairInputs(root *yaml.Node, extensions bool) bool {
 	seen := make(map[*yaml.Node]bool)
 	var walk func(*yaml.Node) bool
 	walk = func(n *yaml.Node) bool {
@@ -344,6 +349,15 @@ func externalRepairInputs(root *yaml.Node) bool {
 					return true
 				}
 			}
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				if !extensions && strings.HasPrefix(n.Content[i].Value, "x-") {
+					continue
+				}
+				if walk(n.Content[i+1]) {
+					return true
+				}
+			}
+			return false
 		}
 		for _, c := range n.Content {
 			if walk(c) {
