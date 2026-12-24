@@ -42,6 +42,7 @@ func TestDocsSiteConfig(t *testing.T) {
 		TryIt: true,
 		Mode:  "docs", Theme: "simple", Nav: "guides/nav.yaml",
 		Layouts: "layouts", AppURL: "https://app.example.org",
+		URLs: "file", URL: "https://docs.example.org",
 	}}
 	opts := &docsOptions{}
 	applyDocsConfigToOptions(cmd, opts, file)
@@ -49,6 +50,8 @@ func TestDocsSiteConfig(t *testing.T) {
 	assert.Equal(t, "docs", opts.mode)
 	assert.Equal(t, "simple", cfg.Theme)
 	assert.Equal(t, "guides/nav.yaml", cfg.NavPath)
+	assert.Equal(t, "file", cfg.URLs)
+	assert.Equal(t, "https://docs.example.org", cfg.SiteURL)
 	assert.Equal(t, "layouts", cfg.SiteLayouts)
 	assert.True(t, cfg.TryIt)
 	assert.True(t, cfg.GuidesFromDocsOnly)

@@ -696,6 +696,8 @@ func buildDocsAggregateConfig(scanRoot, outputDir, assetMode string, opts *docsO
 
 	cfg.Brand = fileConfig.SiteBrand()
 	cfg.NavPath = fileConfig.Site.Nav
+	cfg.URLs = fileConfig.Site.URLs
+	cfg.SiteURL = fileConfig.Site.URL
 	cfg.Include = append([]string(nil), fileConfig.Scan.Include...)
 	cfg.IgnoreRules = append([]string(nil), fileConfig.Scan.IgnoreRules...)
 	cfg.NoiseSegments = append([]string(nil), fileConfig.Grouping.NoiseSegments...)
