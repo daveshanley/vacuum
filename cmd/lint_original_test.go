@@ -817,6 +817,46 @@ func TestVacuumReport_OriginalWithErrorOnBreaking(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestVacuumReport_IgnoreComparisonFindings(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "original.yaml")
+	current := filepath.Join(dir, "current.yaml")
+	ignore := filepath.Join(dir, "ignore.yaml")
+	spec := `openapi: 3.0.3
+info: {title: Pets, version: '1'}
+paths:
+  /pets:
+    get:
+      parameters:
+        - {in: query, name: page, schema: {type: string}}
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Count: {description: Old label, schema: {type: string}}`
+	writeTestFile(t, original, spec)
+	writeTestFile(t, current, strings.NewReplacer("type: string", "type: integer", "Old label", "New label").Replace(spec))
+	writeTestFile(t, ignore, `breaking-change:
+  - '$.paths[*][*].responses[*].headers[*].schema'
+api-change:
+  - '$.paths[*][*].responses[*].headers[*]'`)
+
+	reportPrefix := filepath.Join(dir, "report")
+	cmd := GetVacuumReportCommand()
+	registerPersistentFlags(cmd)
+	cmd.SetArgs([]string{current, reportPrefix, "--original", original, "--ignore-file", ignore,
+		"--error-on-breaking", "--warn-on-changes"})
+	require.NoError(t, cmd.Execute())
+
+	data, err := os.ReadFile(requireSingleGeneratedFile(t, reportPrefix+"-*.json"))
+	require.NoError(t, err)
+	var report vacuum_report.VacuumReport
+	require.NoError(t, json.Unmarshal(data, &report))
+	require.Len(t, report.ResultSet.Results, 1)
+	assert.Equal(t, "breaking-change", report.ResultSet.Results[0].RuleId)
+	assert.Equal(t, "$.paths['/pets'].get.parameters[0].schema", report.ResultSet.Results[0].Path)
+}
+
 func TestVacuumReport_OriginalMissingFile_WarnsAndProceeds(t *testing.T) {
 	spec := "../model/test_files/petstorev3.json"
 	reportPrefix := filepath.Join(t.TempDir(), "vacuum-missing-test")

@@ -428,10 +428,10 @@ func runLint(cmd *cobra.Command, args []string) (runErr error) {
 
 		// Inject change violations if requested
 		if documentChanges != nil && (flags.WarnOnChanges || flags.ErrorOnBreaking) {
-			changeViolations := utils.GenerateChangeViolations(documentChanges, utils.ChangeViolationOptions{
+			changeViolations := generateFilteredChangeViolations(documentChanges, utils.ChangeViolationOptions{
 				WarnOnChanges:   flags.WarnOnChanges,
 				ErrorOnBreaking: flags.ErrorOnBreaking,
-			})
+			}, ignoredItems, buildIgnoreFilterOptions(specBytes, result, flags.LookupTimeoutFlag))
 			// Convert pointer results to values for compatibility with motor.Results
 			for _, v := range changeViolations {
 				if v != nil {
