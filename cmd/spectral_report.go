@@ -400,10 +400,10 @@ vacuum spectral-report --globbed-files "api/**/*.json" -n`,
 
 					// Inject change violations if requested
 					if documentChanges != nil && (warnOnChanges || errorOnBreaking) {
-						changeViolations := utils.GenerateChangeViolations(documentChanges, utils.ChangeViolationOptions{
+						changeViolations := generateFilteredChangeViolations(documentChanges, utils.ChangeViolationOptions{
 							WarnOnChanges:   warnOnChanges,
 							ErrorOnBreaking: errorOnBreaking,
-						})
+						}, ignoredItems, buildIgnoreFilterOptions(specBytes, ruleset, lookupTimeoutFlag))
 						for _, v := range changeViolations {
 							if v != nil {
 								resultSet.Results = append(resultSet.Results, v)
