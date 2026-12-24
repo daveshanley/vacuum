@@ -77,6 +77,16 @@ func severityToUppercase(severity string) string {
 	}
 }
 
+// junitWhitespaceReplacer keeps the failure text readable: line breaks and tabs do not need escaping in element content.
+var junitWhitespaceReplacer = strings.NewReplacer("&#xA;", "\n", "&#x9;", "\t")
+
+// escapeJUnitContents escapes rendered failure text so messages and paths cannot break the XML document.
+func escapeJUnitContents(contents []byte) string {
+	var sb strings.Builder
+	_ = xml.EscapeText(&sb, contents)
+	return junitWhitespaceReplacer.Replace(sb.String())
+}
+
 // BuildJUnitReport generates a JUnit XML report from linting results.
 // By default, only errors create failure elements. Use config.FailOnWarn to include warnings.
 // Info and hint severities always create passing test cases.
@@ -171,7 +181,7 @@ func BuildJUnitReportWithConfig(resultSet *model.RuleResultSet, t time.Time, arg
 				tCase.Failure = &Failure{
 					Message:  r.Message,
 					Type:     severityToUppercase(r.Rule.Severity),
-					Contents: sb.String(),
+					Contents: escapeJUnitContents(sb.Bytes()),
 				}
 			}
 
