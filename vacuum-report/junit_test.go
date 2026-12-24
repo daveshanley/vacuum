@@ -169,3 +169,28 @@ func TestBuildJUnitReport_BackwardsCompatibility(t *testing.T) {
 	assert.Contains(t, output, `failures="1"`)
 	assert.Contains(t, output, `<failure message="This is a warning" type="WARN"`)
 }
+
+func TestBuildJUnitReport_IncludesCustomCategories(t *testing.T) {
+	result := func(id string, category *model.RuleCategory) model.RuleFunctionResult {
+		return model.RuleFunctionResult{
+			Rule:      &model.Rule{Id: id, Severity: model.SeverityError, RuleCategory: category},
+			Message:   id + " failed",
+			StartNode: &yaml.Node{Line: 1, Column: 1},
+			EndNode:   &yaml.Node{Line: 1, Column: 10},
+		}
+	}
+	results := []model.RuleFunctionResult{
+		result("named", &model.RuleCategory{Id: "acme", Name: "ACME style"}),
+		result("named-again", &model.RuleCategory{Id: "acme", Name: "ACME style"}),
+		result("unnamed", &model.RuleCategory{Id: "naming"}),
+		result("built-in", model.RuleCategories[model.CategoryInfo]),
+	}
+
+	output := string(BuildJUnitReport(model.NewRuleResultSet(results), time.Now(), []string{"test.yaml"}))
+
+	assert.Contains(t, output, `<testsuites tests="4" failures="4"`)
+	assert.Contains(t, output, `<testsuite name="Contract Information" tests="1" failures="1">`)
+	assert.Contains(t, output, `<testsuite name="ACME style" tests="2" failures="2">`)
+	assert.Contains(t, output, `<testsuite name="naming" tests="1" failures="1">`)
+	assert.Len(t, model.RuleCategoriesOrdered, 9)
+}

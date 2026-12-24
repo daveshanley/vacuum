@@ -6,6 +6,7 @@ import (
 	"github.com/pb33f/libopenapi/datamodel"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -301,6 +302,31 @@ func (rr *RuleResultSet) GetResultsByRuleCategory(category string) []*RuleFuncti
 		rr.categoryMap[RuleCategories[category]] = results
 	}
 	return results
+}
+
+// GetRuleCategories returns the built-in categories in display order, followed by the custom categories that the
+// results use. A custom category without a name is named after its ID.
+func (rr *RuleResultSet) GetRuleCategories() []*RuleCategory {
+	cats := slices.Clone(RuleCategoriesOrdered)
+	seen := make(map[string]struct{}, len(cats))
+	for _, cat := range cats {
+		seen[cat.Id] = struct{}{}
+	}
+	for _, result := range rr.Results {
+		if result == nil || result.Rule == nil || result.Rule.RuleCategory == nil {
+			continue
+		}
+		cat := result.Rule.RuleCategory
+		if _, ok := seen[cat.Id]; ok {
+			continue
+		}
+		seen[cat.Id] = struct{}{}
+		if cat.Name == "" {
+			cat = &RuleCategory{Id: cat.Id, Name: cat.Id, Description: cat.Description}
+		}
+		cats = append(cats, cat)
+	}
+	return cats
 }
 
 // GetErrorsByRuleCategory will return all results with an error level severity from rule category.

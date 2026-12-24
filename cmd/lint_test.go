@@ -161,6 +161,65 @@ func TestResolveLintCategoryFlagUnknownFallsBackToAllCategories(t *testing.T) {
 	assert.Equal(t, model.RuleCategoriesOrdered, categories)
 }
 
+func TestGetLintCommand_CustomCategoryIsReported(t *testing.T) {
+	dir := t.TempDir()
+	rulesetPath := filepath.Join(dir, "rules.yaml")
+	writeTestFile(t, rulesetPath, `
+rules:
+  acme-title:
+    message: Title must start with ACME
+    severity: error
+    given: $.info
+    category:
+      id: acme
+      name: ACME style guide
+    then:
+      field: title
+      function: pattern
+      functionOptions:
+        match: "^ACME"
+`)
+	spec := `
+openapi: 3.0.3
+info:
+  title: Example API
+  version: 1.0.0
+paths: {}
+`
+	specPath := filepath.Join(dir, "one.yaml")
+	secondSpecPath := filepath.Join(dir, "two.yaml")
+	writeTestFile(t, specPath, spec)
+	writeTestFile(t, secondSpecPath, spec)
+
+	run := func(args ...string) (string, error) {
+		cmd := GetLintCommand()
+		registerPersistentFlags(cmd)
+		cmd.SetOut(bytes.NewBuffer(nil))
+		cmd.SetErr(bytes.NewBuffer(nil))
+		cmd.SetArgs(append([]string{"--no-banner", "--no-style", "-r", rulesetPath}, args...))
+		var err error
+		stdout, stderr := captureOSStreams(t, func() {
+			err = cmd.Execute()
+		})
+		return stdout + stderr, err
+	}
+
+	output, err := run(specPath)
+	require.Error(t, err)
+	assert.Contains(t, output, "ACME style guide")
+
+	output, err = run(specPath, secondSpecPath)
+	require.Error(t, err)
+	assert.Contains(t, output, "ACME style guide")
+
+	_, err = run("--category", "all", specPath)
+	require.Error(t, err)
+
+	output, err = run("--category", "all", "--github-annotations", specPath, secondSpecPath)
+	require.Error(t, err)
+	assert.Equal(t, 2, strings.Count(output, "title=acme-title"))
+}
+
 func TestGetLintCommand_FixFileWarnsWhenNoReportedViolationsSupportAutoFix(t *testing.T) {
 	cmd := GetLintCommand()
 	b := bytes.NewBufferString("")
