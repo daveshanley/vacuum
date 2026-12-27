@@ -93,7 +93,7 @@ func (od OperationDescription) RunRule(nodes []*yaml.Node, context model.RuleFun
 			if len(words) < minWords {
 				results = append(results, buildResult(vacuumUtils.SuppliedOrDefault(context.Rule.Message,
 					fmt.Sprintf("operation method `%s` %s has a `%s` that must be at least `%d` words long",
-						method, location, missing, minWords)), location, node, component))
+						method, location, missing, minWords)), JSONPath, node, component))
 			}
 		}
 	}

@@ -93,6 +93,7 @@ paths:
 
 	assert.Len(t, res, 1)
 	assert.Equal(t, "operation method `POST` at path `/fish/paste` has a `description` that must be at least `10` words long", res[0].Message)
+	assert.Equal(t, "$.paths['/fish/paste'].post", res[0].Path)
 }
 
 func TestOperationDescription_SummaryButNoDescription(t *testing.T) {
