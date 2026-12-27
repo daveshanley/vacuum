@@ -233,3 +233,42 @@ paths:
 	assert.Len(t, res, 4)
 
 }
+
+func TestFormDataConsumeCheck_RunRule_GlobalConsumes(t *testing.T) {
+
+	yml := `swagger: "2.0"
+consumes:
+  - multipart/form-data
+paths:
+  /survey:
+    post:
+      parameters:
+        - in: formData
+          name: name
+          type: string
+    put:
+      consumes:
+        - application/json
+      parameters:
+        - in: formData
+          name: name
+          type: string`
+
+	path := "$"
+
+	var rootNode yaml.Node
+	mErr := yaml.Unmarshal([]byte(yml), &rootNode)
+	assert.NoError(t, mErr)
+
+	rule := buildOpenApiTestRuleAction(path, "formData_consume_check", "", nil)
+	ctx := buildOpenApiTestContext(model.CastToRuleAction(rule.Then), nil)
+	config := index.CreateOpenAPIIndexConfig()
+	ctx.Index = index.NewSpecIndexWithConfig(&rootNode, config)
+
+	def := FormDataConsumeCheck{}
+	res := def.RunRule(rootNode.Content, ctx)
+
+	// post inherits the document level consumes, put overrides it with an unsuitable one.
+	assert.Len(t, res, 1)
+	assert.Equal(t, "$.paths['/survey'].put.parameters", res[0].Path)
+}

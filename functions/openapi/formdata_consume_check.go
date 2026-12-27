@@ -40,6 +40,12 @@ func (fd FormDataConsumeCheck) RunRule(nodes []*yaml.Node, context model.RuleFun
 	paths := context.Index.GetAllPaths()
 	opParams := context.Index.GetAllParametersFromOperations()
 
+	// the document level `consumes` applies to every operation that does not declare its own.
+	var globalConsumes *yaml.Node
+	if root := context.Index.GetRootNode(); root != nil && len(root.Content) > 0 {
+		_, globalConsumes = utils.FindKeyNodeTop("consumes", root.Content[0].Content)
+	}
+
 	for path, methodMap := range paths {
 		var topParams map[string][]*index.Reference
 
@@ -52,6 +58,9 @@ func (fd FormDataConsumeCheck) RunRule(nodes []*yaml.Node, context model.RuleFun
 
 			// extract consumes value
 			_, consumesNode := utils.FindKeyNode("consumes", node.Node.Content)
+			if consumesNode == nil {
+				consumesNode = globalConsumes
+			}
 
 			// does this operation contain params?
 			if opParams[path][method] != nil {
