@@ -27,7 +27,7 @@ func baselineRepairFindings(result *motor.RuleSetExecutionResult, cache *repairB
 	if c.findingsReady {
 		return c.findings, nil
 	}
-	findings, err := repairFindings(result.RuleSetExecution, result.Results)
+	findings, err := repairFindings(result.RuleSetExecution, result.Index, result.Results)
 	if err == nil {
 		c.findings = findings
 		c.findingsReady = true

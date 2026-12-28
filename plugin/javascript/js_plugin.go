@@ -101,6 +101,10 @@ func populateJSResultDefaults(result *model.RuleFunctionResult, node *yaml.Node,
 	path, fromRuleGiven := jsResultPathOrDefault(result.Path, ruleContext.Given)
 	result.Path = path
 	result.PathFromRuleGiven = fromRuleGiven
+	result.NamedPath = ""
+	if !fromRuleGiven {
+		result.NamedPath = path
+	}
 	result.Rule = ruleContext.Rule
 }
 

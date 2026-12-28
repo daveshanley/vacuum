@@ -21,6 +21,7 @@ import (
 	"github.com/daveshanley/vacuum/repair"
 	"github.com/daveshanley/vacuum/utils"
 	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/libopenapi/index"
 )
 
 // RepairVerification owns the final lint result and the verified candidate.
@@ -182,7 +183,7 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 	if err != nil {
 		return fail(err)
 	}
-	afterFindings, err := repairFindings(e, after.Results)
+	afterFindings, err := repairFindings(e, after.Index, after.Results)
 	if err != nil {
 		return fail(err)
 	}
@@ -260,7 +261,10 @@ func diagnosticIdentity(r model.RuleFunctionResult) string {
 	}
 	return r.RuleId + "\x00" + r.Path + "\x00" + message + "\x00" + r.RuleSeverity
 }
-func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunctionResult) ([]repair.Finding, error) {
+
+// repairFindings maps each finding to the authored node that a repair would edit. The index is the one that the
+// results came from. It may be nil when no finding is located away from the node its function was given.
+func repairFindings(execution *motor.RuleSetExecution, idx *index.SpecIndex, results []model.RuleFunctionResult) ([]repair.Finding, error) {
 	root := execution.CanonicalDocument
 	if root == nil {
 		var err error
@@ -277,7 +281,15 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 			id = r.Rule.Id
 		}
 		finding := repair.Finding{Index: i, RuleID: id, Code: r.DiagnosticCode}
-		if r.Origin != nil && r.Origin.AbsoluteLocation != "" && execution.SpecFileName != "" {
+		// A finding located at a path its function named has that place's origin, which says nothing about the
+		// node the function was given.
+		moved := r.NamedPath != "" && r.RepairNode != nil
+		if moved && !rootOwnsNode(idx, r.RepairNode) {
+			finding.Unavailable = "diagnostic belongs to an external source"
+			findings = append(findings, finding)
+			continue
+		}
+		if !moved && r.Origin != nil && r.Origin.AbsoluteLocation != "" && execution.SpecFileName != "" {
 			a, _ := filepath.Abs(execution.SpecFileName)
 			b, _ := filepath.Abs(r.Origin.AbsoluteLocation)
 			if a != b {
@@ -292,7 +304,7 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 		}
 		// Repair owners can come from a separate resolved parse. Verify that
 		// owner's document before allowing a position match into the source.
-		local := r.RepairNode == nil
+		local := r.RepairNode == nil || moved
 		if _, exact := locations.FindExact(node); exact {
 			local = true
 		}
@@ -318,6 +330,23 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 		findings = append(findings, finding)
 	}
 	return findings, nil
+}
+
+// rootOwnsNode reports whether node is from the root document rather than a file it refers to.
+func rootOwnsNode(idx *index.SpecIndex, node *yaml.Node) bool {
+	if idx == nil || idx.GetRolodex() == nil {
+		return true
+	}
+	rolodex := idx.GetRolodex()
+	for _, child := range rolodex.GetIndexes() {
+		if child == rolodex.GetRootIndex() {
+			continue
+		}
+		if origin := child.FindNodeOrigin(node); origin != nil && origin.Node == node {
+			return false
+		}
+	}
+	return true
 }
 func externalRepairBytes(data []byte) bool {
 	var root yaml.Node

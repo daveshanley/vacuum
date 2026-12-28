@@ -1786,13 +1786,15 @@ func runRule(ctx ruleContext) {
 	completed := false
 	if ctx.applyAutoFixes {
 		ctx.autoFixState = &runtime.State{}
-		defer func() {
-			if completed {
-				runtime.Commit(ctx.autoFixContext())
-			}
-			runtime.Release(ctx.autoFixContext())
-		}()
 	}
+	defer func() {
+		if completed {
+			runtime.Commit(ctx.autoFixContext())
+		}
+		// Auto-fixes edit the node a function was given, so findings move only once they are done.
+		locateNamedPaths(ctx)
+		runtime.Release(ctx.autoFixContext())
+	}()
 
 	// Check for missing auto-fix functions when --fix is enabled
 	if ctx.applyAutoFixes && ctx.rule.AutoFixFunction != "" {
@@ -2156,7 +2158,7 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 									results[i].StartNode = node
 									results[i].EndNode = vacuumUtils.BuildEndNode(node)
 								}
-								if target == nil {
+								if target == nil && !resultPathIsNamed(&results[i]) {
 									if path, ok := messagePaths.Lookup(node); ok {
 										results[i].Path = path
 									}

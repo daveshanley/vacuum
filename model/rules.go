@@ -145,7 +145,8 @@ type RuleFunctionResult struct {
 	KeyTarget bool `json:"-" yaml:"-"`
 	// DiagnosticCode identifies a specific condition without parsing Message.
 	DiagnosticCode string `json:"diagnosticCode,omitempty" yaml:"diagnosticCode,omitempty"`
-	// RepairNode identifies the authored object for a repair when StartNode is a display owner.
+	// RepairNode identifies the authored object for a repair when StartNode is a display owner,
+	// or the node a function was given when the finding is located at the path the function named.
 	RepairNode *yaml.Node `json:"-" yaml:"-"`
 	// RepairOnly marks a sibling diagnostic used only to discover and verify fixes.
 	RepairOnly bool `json:"-" yaml:"-"`
@@ -167,6 +168,7 @@ type RuleFunctionResult struct {
 	AutoFixed         bool                 `json:"autoFixed,omitempty" yaml:"autoFixed,omitempty"`           // Whether this violation was auto-fixed
 	PathsTruncated    bool                 `json:"pathsTruncated,omitempty" yaml:"pathsTruncated,omitempty"` // Whether resolved aliases were limited by result-path reconciliation.
 	PathFromRuleGiven bool                 `json:"-" yaml:"-"`                                               // Path was defaulted from the rule's given selector.
+	NamedPath         string               `json:"-" yaml:"-"`                                               // Path the function itself named for this finding, which is then located there. Built-in functions work theirs out from the node and leave it empty.
 
 	// ModelContext may or may nor be populated, depending on the rule used and the context of the rule. If it is
 	// populated, then this is a reference to the model that fired the rule. (not currently used yet)

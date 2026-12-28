@@ -145,7 +145,14 @@ function runRule(input) {
 					expected = "$.paths['" + path + "']"
 				}
 				require.Equal(t, expected, finding.Path)
-				require.Nil(t, finding.Origin)
+				if !withPath {
+					require.Nil(t, finding.Origin)
+					continue
+				}
+				// A finding that names a path is located there, not at the root.
+				require.NotNil(t, finding.Origin)
+				require.Equal(t, filepath.Join(dir, "openapi.yaml"), finding.Origin.AbsoluteLocation)
+				require.Equal(t, map[string]int{"/first": 5, "/second": 9}[path], finding.Origin.Line)
 			}
 		})
 	}
