@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/parser"
 	"github.com/evanw/esbuild/pkg/api"
 )
 
@@ -112,7 +113,12 @@ func prepareWithSource(ctx context.Context, entry string, readFile func(string) 
 	if strings.Contains(code, `throw Error('Dynamic require of "'`) {
 		return nil, fmt.Errorf("dynamic require is unsupported in ruleset %s", entry)
 	}
-	program, err := goja.Compile(entry, code, false)
+	// Without this option goja reads the file that a sourceMappingURL line names.
+	parsed, err := goja.Parse(entry, code, parser.WithDisableSourceMaps)
+	if err != nil {
+		return nil, err
+	}
+	program, err := goja.CompileAST(parsed, false)
 	if err != nil {
 		return nil, err
 	}

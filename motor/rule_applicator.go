@@ -231,8 +231,22 @@ type ruleContext struct {
 	expandedAliases    map[string][]string // all aliases resolved for this spec's format; nil when no aliases
 	runGuard           *ruleRunGuard
 	executionContext   context.Context
+	unfinished         *bool // set by contextEnded; read once the rule's worker is done
 	autoFixGate        chan struct{}
 	autoFixState       *runtime.State
+}
+
+// contextEnded reports whether the rule's context is over. A rule that sees this
+// stops where it is, so it is also marked unfinished: whatever it has collected is
+// partial and must not be reported as the rule's result.
+func (ctx ruleContext) contextEnded() bool {
+	if ctx.executionContext == nil || ctx.executionContext.Err() == nil {
+		return false
+	}
+	if ctx.unfinished != nil {
+		*ctx.unfinished = true
+	}
+	return true
 }
 
 func (e *RuleLookupError) Error() string {
@@ -1968,7 +1982,11 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 		isKeyAction := ctx.contract == model.NativeContract && ruleAction.Field == "@key"
 		var keySources ruleKeySources
 		var messagePaths *vacuumUtils.NodePathIndex
+		messageValues := make(map[*yaml.Node]string)
 		runRule := func(selected []*yaml.Node) []model.RuleFunctionResult {
+			if ctx.contextEnded() {
+				return nil
+			}
 			if ctx.evidence != nil {
 				ctx.evidence.Invocations++
 			}
@@ -1986,6 +2004,9 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 				invocation.MissingValue = (node.Kind == yaml.MappingNode || node.Kind == yaml.SequenceNode) && len(node.Content) == 0
 			}
 			results := ruleFunction.RunRule(selected, invocation)
+			if ctx.contextEnded() {
+				return nil
+			}
 			if isKeyAction && len(results) > 0 {
 				locateKeyResults(results, invocation.KeyTargetPath, ctx.builtinFunctions.FindFunction(ruleAction.Function) == nil)
 			}
@@ -1998,7 +2019,7 @@ func buildResults(ctx ruleContext, ruleAction model.RuleAction, nodes []*yaml.No
 				if len(results) > 0 && messagePaths == nil && ruleMessageNeedsLocation(ctx.rule.Message) {
 					messagePaths = vacuumUtils.NodePathIndexForContext(invocation, ctx.specNode)
 				}
-				formatRuleMessages(ctx, ruleAction, selected, results, messagePaths, invocation.KeyTargetPath)
+				formatRuleMessages(ctx, ruleAction, selected, results, messagePaths, invocation.KeyTargetPath, messageValues)
 			}
 			return results
 		}

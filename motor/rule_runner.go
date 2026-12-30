@@ -208,6 +208,8 @@ func executeRuleContext(
 	runGuard := &ruleRunGuard{}
 	localCtx.runGuard = runGuard
 	localCtx.executionContext = timeoutCtx
+	unfinished := false
+	localCtx.unfinished = &unfinished
 	localCtx.autoFixGate = control.AutoFixGate()
 
 	completed := func() ruleContextResult {
@@ -247,31 +249,33 @@ func executeRuleContext(
 		// completion and cancellation become observable together.
 		select {
 		case <-doneChan:
-			return completed()
+			if !unfinished {
+				return completed()
+			}
 		default:
-		}
-		if runGuard.abandon() {
-			// Once the bounded auto-fix publication phase starts, wait for it to
-			// finish so returned fixed results and ModifiedSpec cannot diverge.
-			<-doneChan
-			return completed()
-		}
-		if control.Err() != nil {
-			// runRule is not cancellable; it may finish after this call returns.
-			// Its output remains isolated in these private local slices.
-			return ruleContextResult{outcome: ruleContextCancelled}
-		}
-		if ctx.logger != nil {
-			ctx.logger.Error("Rule timed out, skipping", "rule", rule.Id, "timeout", execution.Timeout)
-		}
-		// runRule is not cancellable; on timeout its goroutine may finish later,
-		// writing only to these orphaned local slices.
-		return ruleContextResult{
-			outcome: ruleContextTimedOut,
-			errors:  []error{&RuleTimeoutError{RuleId: rule.Id, Timeout: execution.Timeout}},
+			if runGuard.abandon() {
+				// Once the bounded auto-fix publication phase starts, wait for it to
+				// finish so returned fixed results and ModifiedSpec cannot diverge.
+				<-doneChan
+				return completed()
+			}
 		}
 	case <-doneChan:
-		return completed()
+		if !unfinished {
+			return completed()
+		}
+	}
+	// The worker either has not returned or stopped part way because its context
+	// ended. If it is still running, its output stays in these private local slices.
+	if control.Err() != nil {
+		return ruleContextResult{outcome: ruleContextCancelled}
+	}
+	if ctx.logger != nil {
+		ctx.logger.Error("Rule timed out, skipping", "rule", rule.Id, "timeout", execution.Timeout)
+	}
+	return ruleContextResult{
+		outcome: ruleContextTimedOut,
+		errors:  []error{&RuleTimeoutError{RuleId: rule.Id, Timeout: execution.Timeout}},
 	}
 }
 
