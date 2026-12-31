@@ -99,7 +99,9 @@ type sourceInlineIgnore struct {
 }
 
 func resultHasInlineIgnore(ctx ruleContext, result model.RuleFunctionResult) bool {
-	if result.Path == "" {
+	// Each check can be a document lookup. Once the rule has ended its results are
+	// discarded, so do not look up the rest.
+	if result.Path == "" || ctx.contextEnded() {
 		return false
 	}
 	if ctx.arazzo != nil && result.Origin != nil {

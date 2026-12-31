@@ -8,8 +8,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,14 +62,21 @@ type FetchConfig struct {
 	// Default is false (HTTPS only).
 	AllowInsecure bool
 
-	// AllowPrivateNetworks allows requests to private/local network addresses
-	// (localhost, 127.0.0.1, 10.x.x.x, 192.168.x.x, 172.16-31.x.x, etc.)
+	// AllowPrivateNetworks allows requests to private, local and reserved network
+	// addresses (localhost, 127.0.0.1, 10.x.x.x, 192.168.x.x, 172.16-31.x.x, etc.)
 	// Default is false.
 	AllowPrivateNetworks bool
 
 	// UserAgent is the User-Agent header to send with requests.
 	// Defaults to "vacuum-fetch/1.0".
 	UserAgent string
+
+	// checked is the transport that this config made refuse private network
+	// addresses, so that it is not wrapped again for each module created from it.
+	checked struct {
+		config    *FetchConfig // a copy of the config does not inherit the check
+		transport *http.Transport
+	}
 }
 
 // DefaultFetchConfig returns a FetchConfig with secure defaults.
@@ -114,7 +125,9 @@ func (c *FetchConfig) ensureSecureClient() *http.Client {
 
 	// Try to wrap existing transport's DialContext
 	if transport, ok := c.HTTPClient.Transport.(*http.Transport); ok {
-		c.wrapTransportDialContext(transport)
+		if !c.isChecked(transport) {
+			c.setCheckedDial(transport)
+		}
 		return c.HTTPClient
 	}
 
@@ -126,22 +139,62 @@ func (c *FetchConfig) ensureSecureClient() *http.Client {
 	return c.HTTPClient
 }
 
-// wrapTransportDialContext wraps an existing transport's DialContext with
-// private network IP validation. If the transport has no DialContext, we set one.
-func (c *FetchConfig) wrapTransportDialContext(transport *http.Transport) {
-	originalDialContext := transport.DialContext
-	dialer := c.newDialer()
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if err := c.validateResolvedIPs(ctx, addr); err != nil {
+// isChecked reports whether transport still dials through the function that
+// setCheckedDial gave it. A caller can replace DialContext at any time.
+func (c *FetchConfig) isChecked(transport *http.Transport) bool {
+	return c.checked.config == c && c.checked.transport == transport && transport.DialContext != nil &&
+		reflect.ValueOf(transport.DialContext).Pointer() == checkedDialCode
+}
+
+func (c *FetchConfig) setCheckedDial(transport *http.Transport) {
+	transport.DialContext = c.checkedDial(transport.DialContext)
+	c.checked.config, c.checked.transport = c, transport
+}
+
+// checkedDialCode identifies the functions that checkedDial returns, whatever they hold.
+var checkedDialCode = reflect.ValueOf(new(FetchConfig).checkedDial(nil)).Pointer()
+
+// checkedDial returns a dial function that refuses private network addresses. A
+// caller's own function is kept, and is given the address that was checked instead
+// of the host name, so it cannot look the name up again.
+//
+//go:noinline
+func (c *FetchConfig) checkedDial(dial dialFunc) dialFunc {
+	dialer := c.newCheckedDialer()
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dial == nil {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
 			return nil, err
 		}
-
-		// Use original DialContext if available, otherwise use default dialer
-		if originalDialContext != nil {
-			return originalDialContext(ctx, network, addr)
+		addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("DNS resolution failed: %w", err)
 		}
-		return dialer.DialContext(ctx, network, addr)
+		var dialErr error
+		for _, address := range addresses {
+			if isPrivateNetworkIP(address) {
+				continue
+			}
+			conn, err := dial(ctx, network, net.JoinHostPort(address.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			if dialErr == nil {
+				dialErr = err
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		if dialErr == nil {
+			return nil, ErrPrivateNetworkNotAllowed
+		}
+		return nil, dialErr
 	}
 }
 
@@ -158,47 +211,38 @@ func (c *FetchConfig) newDialer() *net.Dialer {
 	}
 }
 
-// validateResolvedIPs checks that a host doesn't resolve to private IPs.
-func (c *FetchConfig) validateResolvedIPs(ctx context.Context, addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return fmt.Errorf("%w: DNS resolution failed: %v", ErrNetworkFailure, err)
-	}
-
-	for _, ip := range ips {
-		if isPrivateNetworkIP(ip.IP) {
-			return fmt.Errorf("%w: %s resolves to private IP %s", ErrPrivateNetworkNotAllowed, host, ip.IP)
+// newCheckedDialer returns a dialer that refuses private network addresses while
+// AllowPrivateNetworks is false. The check runs on each address after the name has
+// been resolved and immediately before connecting to it, so the address that is
+// checked is always the address that is used, whatever DNS answers next.
+func (c *FetchConfig) newCheckedDialer() *net.Dialer {
+	dialer := c.newDialer()
+	dialer.Control = func(_, address string, _ syscall.RawConn) error {
+		if c.AllowPrivateNetworks {
+			return nil
 		}
+		resolved, err := netip.ParseAddrPort(address)
+		if err != nil || isPrivateNetworkIP(resolved.Addr()) {
+			return ErrPrivateNetworkNotAllowed
+		}
+		return nil
 	}
-	return nil
+	return dialer
 }
 
-// createSecureTransport creates an http.Transport with a custom DialContext
-// that validates resolved IP addresses against private network restrictions.
-// This prevents DNS rebinding attacks where a hostname resolves to a private IP.
+// createSecureTransport creates an http.Transport that checks each resolved address
+// against the private network restrictions as it connects. This prevents DNS
+// rebinding attacks where a hostname resolves to a private IP.
 func (c *FetchConfig) createSecureTransport() *http.Transport {
-	dialer := c.newDialer()
-
-	return &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if !c.AllowPrivateNetworks {
-				if err := c.validateResolvedIPs(ctx, addr); err != nil {
-					return nil, err
-				}
-			}
-			return dialer.DialContext(ctx, network, addr)
-		},
+	transport := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          defaultMaxIdleConns,
 		IdleConnTimeout:       defaultIdleConnTimeout,
 		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
 		ExpectContinueTimeout: defaultExpectContinue,
 	}
+	c.setCheckedDial(transport)
+	return transport
 }
 
 // ValidateURL checks if a URL is allowed based on the configuration.
@@ -248,8 +292,8 @@ func isPrivateNetwork(host string) bool {
 		return true
 	}
 
-	ip := net.ParseIP(host)
-	if ip == nil {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
 		// Hostname - will be checked at dial time when resolved
 		return false
 	}
@@ -257,45 +301,51 @@ func isPrivateNetwork(host string) bool {
 	return isPrivateNetworkIP(ip)
 }
 
-// isPrivateNetworkIP checks if an IP address is in a private/local network range.
-func isPrivateNetworkIP(ip net.IP) bool {
-	if ip.IsLoopback() {
+// reservedNetworks are the IPv4 blocks, and the blocks inside IPv6 global unicast,
+// that are not addresses on the public internet.
+// https://www.iana.org/assignments/iana-ipv4-special-registry
+// https://www.iana.org/assignments/iana-ipv6-special-registry
+var reservedNetworks = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // this host; connects to the local machine
+	netip.MustParsePrefix("10.0.0.0/8"),      // private
+	netip.MustParsePrefix("100.64.0.0/10"),   // carrier-grade NAT
+	netip.MustParsePrefix("127.0.0.0/8"),     // loopback
+	netip.MustParsePrefix("169.254.0.0/16"),  // link-local, including cloud metadata
+	netip.MustParsePrefix("172.16.0.0/12"),   // private
+	netip.MustParsePrefix("192.0.0.0/24"),    // protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // documentation
+	netip.MustParsePrefix("192.88.99.0/24"),  // former 6to4 relays
+	netip.MustParsePrefix("192.168.0.0/16"),  // private
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // documentation
+	netip.MustParsePrefix("203.0.113.0/24"),  // documentation
+	netip.MustParsePrefix("224.0.0.0/4"),     // multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved, and broadcast
+	netip.MustParsePrefix("2001::/23"),       // protocol assignments, including Teredo
+	netip.MustParsePrefix("2001:db8::/32"),   // documentation
+	netip.MustParsePrefix("2002::/16"),       // 6to4, which embeds an IPv4 address
+	netip.MustParsePrefix("3fff::/20"),       // documentation
+}
+
+var (
+	globalUnicastIPv6 = netip.MustParsePrefix("2000::/3")
+	nat64Prefix       = netip.MustParsePrefix("64:ff9b::/96")
+)
+
+// isPrivateNetworkIP reports whether an address is anything but a public one:
+// private, local, or reserved.
+func isPrivateNetworkIP(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("") // a prefix never contains an address that has a zone
+	if nat64Prefix.Contains(ip) {
+		// An IPv6-only network reaches public IPv4 hosts through this prefix, so
+		// judge the IPv4 address in the last four bytes.
+		bytes := ip.As16()
+		ip = netip.AddrFrom4([4]byte(bytes[12:]))
+	}
+	if ip.Is6() && !globalUnicastIPv6.Contains(ip) {
 		return true
 	}
-
-	if ip4 := ip.To4(); ip4 != nil {
-		// 10.0.0.0/8
-		if ip4[0] == 10 {
-			return true
-		}
-		// 172.16.0.0/12
-		if ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31 {
-			return true
-		}
-		// 192.168.0.0/16
-		if ip4[0] == 192 && ip4[1] == 168 {
-			return true
-		}
-		// 169.254.0.0/16 (link-local)
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return true
-		}
-	}
-
-	if ip.Equal(net.IPv6loopback) {
-		return true
-	}
-
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-
-	// IPv6 unique local (fc00::/7)
-	if len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc {
-		return true
-	}
-
-	return false
+	return slices.ContainsFunc(reservedNetworks, func(network netip.Prefix) bool { return network.Contains(ip) })
 }
 
 // isHostInList checks if a host matches any entry in the list.

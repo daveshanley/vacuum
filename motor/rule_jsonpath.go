@@ -5,6 +5,7 @@
 package motor
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -23,18 +24,16 @@ type cachedRuleJSONPath struct {
 	err  error
 }
 
-type ruleJSONPathQueryResult struct {
-	nodes []*yaml.Node
-	err   error
-}
-
+// findRuleGivenNodes looks up expression in node. The lookup ends with its own
+// timeout or with parent, whichever comes first.
 func findRuleGivenNodes(
+	parent context.Context,
 	node *yaml.Node,
 	expression string,
 	timeout time.Duration,
 	cache *sync.Map,
 	contract model.Contract,
-) ([]*yaml.Node, error) {
+) (nodes []*yaml.Node, err error) {
 	path, err := compileRuleGivenPath(expression, cache, contract)
 	if err != nil {
 		return nil, err
@@ -43,24 +42,26 @@ func findRuleGivenNodes(
 		timeout = 500 * time.Millisecond
 	}
 
-	result := make(chan ruleJSONPathQueryResult, 1)
-	go func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				result <- ruleJSONPathQueryResult{err: fmt.Errorf("JSONPath query panic: %v", recovered)}
-			}
-		}()
-		result <- ruleJSONPathQueryResult{nodes: path.Query(node)}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			nodes, err = nil, fmt.Errorf("JSONPath query panic: %v", recovered)
+		}
 	}()
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case queryResult := <-result:
-		return queryResult.nodes, queryResult.err
-	case <-timer.C:
+	if parent == nil {
+		parent = context.Background()
+	}
+	// The query stops when time is up. It is not left running in the background.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	nodes, err = path.QueryContext(ctx, node)
+	if parent.Err() != nil {
+		return nil, parent.Err()
+	}
+	if err != nil || time.Since(start) > timeout {
 		return nil, fmt.Errorf("node lookup timeout exceeded (%v); increase --lookup-timeout to allow more time", timeout)
 	}
+	return nodes, nil
 }
 
 func compileRuleGivenPath(expression string, cache *sync.Map, contract model.Contract) (*jsonpath.JSONPath, error) {

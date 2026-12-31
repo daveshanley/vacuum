@@ -133,6 +133,10 @@ func applyAsyncAPIRulesToRuleSet(
 		), true
 	}
 	config.RemoteURLHandler = vacuumUtils.CreateRemoteURLHandlerWithContext(control.Context(), httpClient)
+	if execution.RolodexFS != nil {
+		// libasyncapi has no RemoteFS. The caller's files decide which addresses may be read.
+		config.RemoteURLHandler = RemoteFSHandler(control.Context(), execution.RolodexFS)
+	}
 
 	asyncCtx, err := asyncapi_context.NewContext(execution.Spec, execution.SpecFileName, config)
 	if err != nil {

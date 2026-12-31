@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"strings"
 
 	"github.com/daveshanley/vacuum/config"
@@ -276,8 +277,17 @@ func (m *Fetch) executeRequest(ctx context.Context, url string, opts *fetchOptio
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("%w after %v", ErrFetchTimeout, m.config.DefaultTimeout)
 		}
+		// The function sees this error. Leave out what the HTTP client adds to it: the
+		// address a name resolved to, or the target of a refused redirect.
+		if errors.Is(err, ErrPrivateNetworkNotAllowed) {
+			return nil, ErrPrivateNetworkNotAllowed
+		}
 		// check if the error is redirect-related (redirect: "error" mode or blocked redirect target)
 		if errors.Is(err, ErrRedirectNotAllowed) {
+			var clientErr *neturl.Error
+			if errors.As(err, &clientErr) {
+				return nil, clientErr.Err
+			}
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %v", ErrNetworkFailure, err)

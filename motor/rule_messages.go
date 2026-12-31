@@ -16,7 +16,11 @@ import (
 
 // formatRuleMessages runs once for each function result, before auto-fixes can
 // change its value. Replacement text is never interpreted as another template.
-func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*yaml.Node, results []model.RuleFunctionResult, paths *vacuumUtils.NodePathIndex, keyPath func(*yaml.Node) (string, bool)) {
+//
+// values holds the text of each {{value}} target for the action, so findings that
+// share a target do not decode it again. Formatting stops when the rule's context
+// ends, which also marks the rule unfinished.
+func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*yaml.Node, results []model.RuleFunctionResult, paths *vacuumUtils.NodePathIndex, keyPath func(*yaml.Node) (string, bool), values map[*yaml.Node]string) {
 	rule, root, updates := ctx.rule, ctx.specNode, ctx.messageUpdates
 	if keyPath != nil {
 		action.Field = ""
@@ -31,6 +35,9 @@ func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*ya
 		}
 	}
 	for i := range results {
+		if ctx.contextEnded() {
+			return
+		}
 		result := &results[i]
 		result.Rule = rule
 		original := doctorMessageKey{rule.Id, result.StartNode, result.Path, result.Message}
@@ -51,15 +58,10 @@ func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*ya
 				target = valueNode
 			}
 			if target != nil && needsValue {
-				if target.Kind == yaml.ScalarNode {
-					value = target.Value
-				} else {
-					var decoded any
-					if target.Decode(&decoded) == nil {
-						if encoded, err := json.Marshal(decoded); err == nil {
-							value = string(encoded)
-						}
-					}
+				var known bool
+				if value, known = values[target]; !known {
+					value = messageValue(target)
+					values[target] = value
 				}
 			}
 		}
@@ -74,6 +76,38 @@ func formatRuleMessages(ctx ruleContext, action model.RuleAction, selected []*ya
 			updates.Store(original, doctorMessageUpdate{result.Message, rule.Message})
 		}
 	}
+}
+
+// maxMessageValueLength bounds {{value}}, in characters. A document can hold a very
+// large value, and every finding on it carries its own copy of the message.
+const maxMessageValueLength = 1000
+
+// messageValue returns the text of a {{value}} target: a scalar as written, or a
+// mapping or sequence as JSON. Text over the limit is cut and ends in "...".
+func messageValue(target *yaml.Node) string {
+	value := target.Value
+	if target.Kind != yaml.ScalarNode {
+		var decoded any
+		if target.Decode(&decoded) != nil {
+			return ""
+		}
+		encoded, err := json.Marshal(decoded)
+		if err != nil {
+			return ""
+		}
+		value = string(encoded)
+	}
+	if len(value) <= maxMessageValueLength {
+		return value
+	}
+	characters := 0
+	for i := range value {
+		if characters == maxMessageValueLength {
+			return value[:i] + "..."
+		}
+		characters++
+	}
+	return value
 }
 
 // Rule message paths use escaped JSON Pointers, as in Spectral templates.

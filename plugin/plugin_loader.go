@@ -90,7 +90,7 @@ func loadFunctions(path string, silence bool, timeout time.Duration, strict bool
 				return nil, &FunctionLoadError{Source: fPath, Function: fName, Err: e}
 			}
 
-			function := javascript.NewJSRuleFunction(fName, string(p))
+			function := javascript.NewJSRuleFunctionInFolder(fName, string(p), path)
 			function.(*javascript.JSRuleFunction).SetTimeout(timeout)
 
 			if err := function.CheckScript(); err != nil {

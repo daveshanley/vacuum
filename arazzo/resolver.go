@@ -17,6 +17,7 @@ import (
 	"github.com/pb33f/go-yaml"
 	validation "github.com/pb33f/libopenapi-validator/arazzo"
 	source "github.com/pb33f/libopenapi/arazzo"
+	"github.com/pb33f/libopenapi/index"
 )
 
 // SourceDocument retains authored text and nodes from a resolved source.
@@ -33,12 +34,15 @@ type SourceDocument struct {
 type Resolver struct {
 	AllowFiles  bool
 	AllowRemote bool
-	LocalFS     fs.FS
-	BasePath    string
-	Client      *http.Client
-	Sources     map[string]*SourceDocument
-	Files       int
-	Bytes       int64
+	// LocalFS holds the caller's files. When it is set, remote sources are opened
+	// through it by their address as well, and Client is not used: the caller
+	// decides which addresses may be read.
+	LocalFS  fs.FS
+	BasePath string
+	Client   *http.Client
+	Sources  map[string]*SourceDocument
+	Files    int
+	Bytes    int64
 }
 
 // Resolve reads one bounded source document and preserves its original nodes.
@@ -56,6 +60,17 @@ func (r *Resolver) Resolve(ctx context.Context, request source.SourceRequest) (*
 	case "http", "https":
 		if !r.AllowRemote {
 			return nil, source.ErrUnresolvedSourceDesc
+		}
+		if r.LocalFS != nil {
+			remote := *u
+			remote.Fragment, remote.RawFragment = "", ""
+			file, err := r.open(ctx, remote.String())
+			if err != nil {
+				return nil, err
+			}
+			body = file
+			defer body.Close()
+			break
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
@@ -93,7 +108,7 @@ func (r *Resolver) Resolve(ctx context.Context, request source.SourceRequest) (*
 					return nil, err
 				}
 			}
-			file, err = r.LocalFS.Open(filepath.ToSlash(path))
+			file, err = r.open(ctx, filepath.ToSlash(path))
 		} else {
 			info, statErr := os.Stat(path)
 			if statErr != nil {
@@ -143,6 +158,24 @@ func (r *Resolver) Resolve(ctx context.Context, request source.SourceRequest) (*
 	r.Files++
 	r.Bytes += int64(len(data))
 	return &source.ResolvedSource{Name: request.Name, RetrievalURI: retrievalURI, RootNode: root, SourceBytes: data}, nil
+}
+
+// open reads from the caller's files, which can end with the validation.
+func (r *Resolver) open(ctx context.Context, name string) (fs.File, error) {
+	var file fs.File
+	var err error
+	if contextual, ok := r.LocalFS.(index.RolodexFSWithContext); ok {
+		file, err = contextual.OpenWithContext(ctx, name)
+	} else {
+		file, err = r.LocalFS.Open(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if file == nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return file, nil
 }
 
 // DocumentURI resolves a CLI filename against its explicit base. File names

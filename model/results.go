@@ -92,12 +92,21 @@ var paramRegex = regexp.MustCompile(`(\w+)\['([\w{}/:_-]+)'`)
 var indexRegex = regexp.MustCompile(`(\w+)\[(\d+)]`)
 
 // appendSpectralPathSegment appends one dot-separated JSONPath segment to path, splitting `name['key']` and `name[0]`
-// into two segments. Most segments have no bracket, so the regular expressions only run when they can match:
-// paramRegex needs "['" and indexRegex needs '[' followed by a digit.
+// into two segments, and `name['key']['key']` into one for the name and one for each bracket. Most segments have no
+// bracket, so the regular expressions only run when they can match: paramRegex needs "['" and indexRegex needs '['
+// followed by a digit.
 func appendSpectralPathSegment(path []string, segment string) []string {
 	bracket := strings.IndexByte(segment, '[')
 	if bracket < 0 {
 		return append(path, segment)
+	}
+	if name := segment[:bracket]; strings.Count(segment[bracket:], "[") > 1 && !strings.ContainsAny(name, `'"]`) {
+		if keys := splitBrackets(segment[bracket:]); len(keys) > 1 {
+			if name != "" && name != "$" {
+				path = append(path, name)
+			}
+			return append(path, keys...)
+		}
 	}
 	if strings.Contains(segment[bracket:], "['") {
 		if p := paramRegex.FindStringSubmatch(segment); len(p) == 3 {
@@ -110,6 +119,60 @@ func appendSpectralPathSegment(path []string, segment string) []string {
 		}
 	}
 	return append(path, segment)
+}
+
+// splitBrackets returns the key or index in each bracket of a run such as `['key'][0]`. Anything that is neither, such
+// as a filter, ends the run and is returned whole so that no part of the path is lost.
+func splitBrackets(run string) []string {
+	var keys []string
+	for strings.HasPrefix(run, "[") {
+		key, rest, ok := cutBracket(run)
+		if !ok {
+			return append(keys, run)
+		}
+		keys = append(keys, key)
+		run = rest
+	}
+	return keys
+}
+
+// cutBracket splits the quoted key or the index in the bracket that opens run from what follows that bracket.
+func cutBracket(run string) (key, rest string, ok bool) {
+	if len(run) < 3 {
+		return "", "", false
+	}
+	quote := run[1]
+	if quote != '\'' && quote != '"' {
+		end := strings.IndexByte(run, ']')
+		if end < 2 || strings.Trim(run[1:end], "0123456789") != "" {
+			return "", "", false
+		}
+		return run[1:end], run[end+1:], true
+	}
+	for k := 2; k+1 < len(run); k++ {
+		if run[k] == '\\' {
+			k++
+			continue
+		}
+		if run[k] == quote && run[k+1] == ']' {
+			return unquotePathKey(run[1 : k+1]), run[k+2:], true
+		}
+	}
+	return "", "", false
+}
+
+func unquotePathKey(quoted string) string {
+	key := quoted[1 : len(quoted)-1]
+	if !strings.Contains(key, `\`) {
+		return key
+	}
+	if quoted[0] == '\'' {
+		return strings.NewReplacer(`\'`, `'`, `\\`, `\`).Replace(key)
+	}
+	if unquoted, err := strconv.Unquote(quoted); err == nil {
+		return unquoted
+	}
+	return key
 }
 
 // hasIndexBracket reports whether s contains '[' followed by an ASCII digit.

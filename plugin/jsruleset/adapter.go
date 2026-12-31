@@ -145,17 +145,21 @@ func (a *adapter) RunRule(nodes []*yaml.Node, rfc model.RuleFunctionContext) []m
 					if !ok || p.ClassName() != "Array" {
 						return fmt.Errorf("finding path must be an array")
 					}
-					resultPath = make([]any, int(p.Get("length").ToInteger()))
-					for j := range resultPath {
-						v := p.Get(strconv.Itoa(j))
-						switch x := v.Export().(type) {
+					resultPath = []any{}
+					for j := range int(p.Get("length").ToInteger()) {
+						// Get returns nil for a hole in the array.
+						var segment any
+						if v := p.Get(strconv.Itoa(j)); v != nil {
+							segment = v.Export()
+						}
+						switch x := segment.(type) {
 						case string:
-							resultPath[j] = x
+							resultPath = append(resultPath, x)
 						case int64:
 							if x < 0 {
 								return fmt.Errorf("path index must be nonnegative")
 							}
-							resultPath[j] = int(x)
+							resultPath = append(resultPath, int(x))
 						default:
 							return fmt.Errorf("path segments must be strings or integer indices")
 						}

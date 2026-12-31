@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/daveshanley/vacuum/motor"
 	"github.com/daveshanley/vacuum/motor/autofix/runtime"
@@ -21,6 +23,7 @@ import (
 	"github.com/daveshanley/vacuum/repair"
 	"github.com/daveshanley/vacuum/utils"
 	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/libopenapi/index"
 )
 
 // RepairVerification owns the final lint result and the verified candidate.
@@ -166,7 +169,7 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 		}
 		e.RolodexFS = indexedSources
 	}
-	if !hasExternal && externalRepairBytes(candidate) {
+	if !hasExternal && externalRepairBytes(candidate, execution.ExtractReferencesFromExtensions) {
 		return nil, fmt.Errorf("repair cannot introduce external inputs")
 	}
 	after := motor.ApplyRulesToRuleSetWithOptions(e, options)
@@ -182,7 +185,7 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 	if err != nil {
 		return fail(err)
 	}
-	afterFindings, err := repairFindings(e, after.Results)
+	afterFindings, err := repairFindings(e, after.Index, after.Results)
 	if err != nil {
 		return fail(err)
 	}
@@ -203,6 +206,12 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 			r.Message = originalDiagnosticLines(r.Message, correspondence)
 		}
 		k := diagnosticIdentity(r)
+		if baseline[k] == 0 && afterFindings[i].Unavailable == "" {
+			// A diagnostic at a renamed key reads the new name. It is the original
+			// diagnostic when it is otherwise identical at the same authored place.
+			r.Message = originalDiagnosticNames(r.Message, correspondence.KeyRenames(afterFindings[i].Pointer))
+			k = diagnosticIdentity(r)
+		}
 		if baseline[k] == 0 {
 			return fail(fmt.Errorf("repair introduces diagnostic %s at %s", r.RuleId, r.Path))
 		}
@@ -260,7 +269,10 @@ func diagnosticIdentity(r model.RuleFunctionResult) string {
 	}
 	return r.RuleId + "\x00" + r.Path + "\x00" + message + "\x00" + r.RuleSeverity
 }
-func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunctionResult) ([]repair.Finding, error) {
+
+// repairFindings maps each finding to the authored node that a repair would edit. The index is the one that the
+// results came from. It may be nil when no finding is located away from the node its function was given.
+func repairFindings(execution *motor.RuleSetExecution, idx *index.SpecIndex, results []model.RuleFunctionResult) ([]repair.Finding, error) {
 	root := execution.CanonicalDocument
 	if root == nil {
 		var err error
@@ -277,7 +289,15 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 			id = r.Rule.Id
 		}
 		finding := repair.Finding{Index: i, RuleID: id, Code: r.DiagnosticCode}
-		if r.Origin != nil && r.Origin.AbsoluteLocation != "" && execution.SpecFileName != "" {
+		// A finding located at a path its function named has that place's origin, which says nothing about the
+		// node the function was given.
+		moved := r.NamedPath != "" && r.RepairNode != nil
+		if moved && !rootOwnsNode(idx, r.RepairNode) {
+			finding.Unavailable = "diagnostic belongs to an external source"
+			findings = append(findings, finding)
+			continue
+		}
+		if !moved && r.Origin != nil && r.Origin.AbsoluteLocation != "" && execution.SpecFileName != "" {
 			a, _ := filepath.Abs(execution.SpecFileName)
 			b, _ := filepath.Abs(r.Origin.AbsoluteLocation)
 			if a != b {
@@ -292,7 +312,7 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 		}
 		// Repair owners can come from a separate resolved parse. Verify that
 		// owner's document before allowing a position match into the source.
-		local := r.RepairNode == nil
+		local := r.RepairNode == nil || moved
 		if _, exact := locations.FindExact(node); exact {
 			local = true
 		}
@@ -319,17 +339,52 @@ func repairFindings(execution *motor.RuleSetExecution, results []model.RuleFunct
 	}
 	return findings, nil
 }
-func externalRepairBytes(data []byte) bool {
+
+// rootOwnsNode reports whether node is from the root document rather than a file it refers to.
+func rootOwnsNode(idx *index.SpecIndex, node *yaml.Node) bool {
+	if idx == nil || idx.GetRolodex() == nil {
+		return true
+	}
+	rolodex := idx.GetRolodex()
+	for _, child := range rolodex.GetIndexes() {
+		if child == rolodex.GetRootIndex() {
+			continue
+		}
+		if origin := child.FindNodeOrigin(node); origin != nil && origin.Node == node {
+			return false
+		}
+	}
+	return true
+}
+
+func externalRepairBytes(data []byte, extensions bool) bool {
 	var root yaml.Node
 	if yaml.Unmarshal(data, &root) != nil {
 		return true
 	}
-	return externalRepairInputs(&root)
+	return externalRepairInputs(&root, extensions)
 }
-func externalRepairInputs(root *yaml.Node) bool {
+
+// namedEntries are the fields whose keys are names that the author chose, so that a
+// key in them that starts with x- is not an extension.
+var namedEntries = map[string]bool{
+	"$defs": true, "callbacks": true, "channels": true, "content": true, "definitions": true, "dependencies": true,
+	"dependentSchemas": true, "encoding": true, "examples": true, "headers": true, "links": true, "messages": true,
+	"operations": true, "parameters": true, "patternProperties": true, "properties": true, "schemas": true,
+	"securityDefinitions": true, "servers": true, "variables": true, "webhooks": true,
+}
+
+// externalRepairInputs reports references that leave the document. A reference
+// beneath an extension counts only when extensions is set: lint reads extension
+// references only with ExtractReferencesFromExtensions, so otherwise they are
+// authored data and not an input a repair could depend on.
+func externalRepairInputs(root *yaml.Node, extensions bool) bool {
+	const document = "\x00"
 	seen := make(map[*yaml.Node]bool)
-	var walk func(*yaml.Node) bool
-	walk = func(n *yaml.Node) bool {
+	// field is the field that n is the value of, and parent the field that one is in.
+	// Both are empty for a named entry and for an item of an array.
+	var walk func(n *yaml.Node, field, parent string) bool
+	walk = func(n *yaml.Node, field, parent string) bool {
 		if n == nil || seen[n] {
 			return false
 		}
@@ -344,15 +399,37 @@ func externalRepairInputs(root *yaml.Node) bool {
 					return true
 				}
 			}
+			// An operation has a field for its responses that can be extended. The other
+			// places for them are names alone.
+			named := namedEntries[field] || parent == "components" || parent == document && field == "responses"
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				key := n.Content[i].Value
+				if named {
+					if walk(n.Content[i+1], "", "") {
+						return true
+					}
+					continue
+				}
+				if !extensions && strings.HasPrefix(key, "x-") {
+					continue
+				}
+				if walk(n.Content[i+1], key, field) {
+					return true
+				}
+			}
+			return false
+		}
+		if n.Kind == yaml.DocumentNode {
+			return len(n.Content) > 0 && walk(n.Content[0], document, "")
 		}
 		for _, c := range n.Content {
-			if walk(c) {
+			if walk(c, "", "") {
 				return true
 			}
 		}
 		return false
 	}
-	return walk(root)
+	return walk(root, document, "")
 }
 
 // RunRepairs plans and optionally verifies built-in/policy repairs with one
@@ -490,6 +567,43 @@ func originalDiagnosticLines(message string, correspondence *repair.Corresponden
 		}
 		return part
 	})
+}
+
+// originalDiagnosticNames writes each renamed key as the author named it. Only
+// a whole name is translated: a longer word that contains the new name is not
+// the renamed key.
+func originalDiagnosticNames(message string, renames []repair.KeyRename) string {
+	for _, rename := range renames {
+		if rename.New == "" {
+			continue
+		}
+		var out strings.Builder
+		from := 0
+		for {
+			i := strings.Index(message[from:], rename.New)
+			if i < 0 {
+				break
+			}
+			start := from + i
+			end := start + len(rename.New)
+			before, _ := utf8.DecodeLastRuneInString(message[:start])
+			after, _ := utf8.DecodeRuneInString(message[end:])
+			out.WriteString(message[from:start])
+			if nameRune(before) || nameRune(after) {
+				out.WriteString(rename.New)
+			} else {
+				out.WriteString(rename.Old)
+			}
+			from = end
+		}
+		out.WriteString(message[from:])
+		message = out.String()
+	}
+	return message
+}
+
+func nameRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 // Resolver coordinates are presentation data. Canonical pointer and error text

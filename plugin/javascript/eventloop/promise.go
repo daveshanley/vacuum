@@ -6,6 +6,7 @@ package eventloop
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"github.com/dop251/goja"
 )
@@ -26,29 +27,23 @@ type PromiseResult struct {
 	Error error
 }
 
+var promiseType = reflect.TypeFor[*goja.Promise]()
+
 // IsPromise checks if a goja.Value is a Promise
 func IsPromise(value goja.Value) bool {
-	if value == nil || value == goja.Undefined() || value == goja.Null() {
-		return false
-	}
-
-	exported := value.Export()
-	_, ok := exported.(*goja.Promise)
-	return ok
+	return GetPromise(value) != nil
 }
 
 // GetPromise extracts a *goja.Promise from a goja.Value
 // Returns nil if the value is not a Promise
 func GetPromise(value goja.Value) *goja.Promise {
-	if value == nil || value == goja.Undefined() || value == goja.Null() {
+	// Exporting anything else would convert all of it, and run its getters, only to
+	// find that it is not a Promise.
+	if object, ok := value.(*goja.Object); !ok || object.ExportType() != promiseType {
 		return nil
 	}
-
-	exported := value.Export()
-	if promise, ok := exported.(*goja.Promise); ok {
-		return promise
-	}
-	return nil
+	promise, _ := value.Export().(*goja.Promise)
+	return promise
 }
 
 // AwaitPromise waits for a Promise to resolve or reject.

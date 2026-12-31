@@ -113,12 +113,6 @@ func locateDoctorNodePaths(context model.RuleFunctionContext, node *yaml.Node) (
 		return path, allPaths, locatedObjects
 	}
 
-	if node.Line > 0 {
-		if path, allPaths, locatedObjects, found := locateNodePathsByLine(context, node.Line, fallbackPath); found {
-			return path, allPaths, locatedObjects
-		}
-	}
-
 	if path, allPaths, found := locateReferencedParameterPaths(context, node); found {
 		return path, allPaths, nil
 	}
@@ -128,11 +122,6 @@ func locateDoctorNodePaths(context model.RuleFunctionContext, node *yaml.Node) (
 		if origin != nil {
 			if origin.Node != nil {
 				if path, allPaths, locatedObjects, found := locateNodePathsDirect(context, origin.Node, fallbackPath); found {
-					return path, allPaths, locatedObjects
-				}
-			}
-			if origin.Line > 0 {
-				if path, allPaths, locatedObjects, found := locateNodePathsByLine(context, origin.Line, fallbackPath); found {
 					return path, allPaths, locatedObjects
 				}
 			}
@@ -194,26 +183,6 @@ func locateNodePathsDirect(context model.RuleFunctionContext, node *yaml.Node, f
 	if err != nil || len(locatedObjects) == 0 {
 		return fallbackPath, nil, nil, false
 	}
-	locatedPath, allPaths := buildLocatedPaths(locatedObjects, fallbackPath)
-	return locatedPath, allPaths, locatedObjects, true
-}
-
-func locateNodePathsByLine(context model.RuleFunctionContext, line int, fallbackPath string) (string, []string, []v3.Foundational, bool) {
-	locatedByLine, err := context.DrDocument.LocateModelByLine(line)
-	if err != nil || len(locatedByLine) == 0 {
-		return fallbackPath, nil, nil, false
-	}
-
-	locatedObjects := make([]v3.Foundational, 0, len(locatedByLine))
-	for _, obj := range locatedByLine {
-		if foundational, ok := obj.(v3.Foundational); ok {
-			locatedObjects = append(locatedObjects, foundational)
-		}
-	}
-	if len(locatedObjects) == 0 {
-		return fallbackPath, nil, nil, false
-	}
-
 	locatedPath, allPaths := buildLocatedPaths(locatedObjects, fallbackPath)
 	return locatedPath, allPaths, locatedObjects, true
 }

@@ -1239,3 +1239,19 @@ func TestSchema_Issue799_ItemsPropertiesFromRawMap(t *testing.T) {
 	// Bug: This also fails with circular reference
 	assert.Len(t, res, 0, "Should pass - parameter has name")
 }
+
+// The schema of a rule is not checked if it names something outside itself. That is a finding, not a clean result.
+func TestOpenAPISchema_NamesAFile(t *testing.T) {
+	yml := "info: {title: 5}"
+	nodes, _ := utils.FindNodes([]byte(yml), "$.info")
+	var n yaml.Node
+	assert.NoError(t, yaml.Unmarshal([]byte("$schema: file:///private/meta.json\ntype: string"), &n))
+	opts := map[string]interface{}{"schema": testGenerateJSONSchema(n.Content[0])}
+	rule := model.Rule{Given: "$.info", Then: &model.RuleAction{Field: "title", Function: "schema", FunctionOptions: opts}, Description: "Title"}
+	ctx := model.RuleFunctionContext{RuleAction: model.CastToRuleAction(rule.Then), Rule: &rule, Options: opts, Given: rule.Given}
+
+	res := (&Schema{}).RunRule(nodes, ctx)
+
+	assert.Len(t, res, 1)
+	assert.Equal(t, "Title: not checked: the schema uses `meta.json`, which is not part of it", res[0].Message)
+}

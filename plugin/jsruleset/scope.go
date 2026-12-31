@@ -13,6 +13,7 @@ import (
 	"github.com/daveshanley/vacuum/plugin/javascript/eventloop"
 	"github.com/daveshanley/vacuum/plugin/javascript/eventloop/fetch"
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/parser"
 	"github.com/pb33f/go-yaml"
 )
 
@@ -58,6 +59,9 @@ func (p *Prepared) open(parent context.Context, fetchConfig *config.FetchConfig)
 	s.paths = make(map[*yaml.Node]map[*yaml.Node][]any)
 	s.functionNames = p.functionNames
 	s.gate <- struct{}{}
+	// By default goja reads the file that a sourceMappingURL comment names, and
+	// eval lets a running script name any file.
+	s.vm.SetParserOptions(parser.WithDisableSourceMaps)
 	s.loop = eventloop.New(s.vm)
 	fm, err := fetch.NewFetchModuleFromConfig(s.loop, fetchConfig)
 	if err != nil {
@@ -133,8 +137,8 @@ func (p *Prepared) open(parent context.Context, fetchConfig *config.FetchConfig)
 	return s, nil
 }
 
-// run includes time spent waiting for the VM in the caller's deadline. Interrupt
-// completion is joined before clearing it, so it cannot reach the next caller.
+// run includes time spent waiting for the VM in the caller's deadline. Everything
+// that can reach JavaScript belongs inside fn, and that includes reading a result.
 func (s *Scope) run(ctx context.Context, fn func() error) error {
 	if ctx == nil {
 		ctx = s.ctx
@@ -157,19 +161,9 @@ func (s *Scope) run(ctx context.Context, fn func() error) error {
 	defer cancel()
 	stopScope := context.AfterFunc(s.ctx, cancel)
 	defer stopScope()
-	interrupted := make(chan struct{})
-	stop := context.AfterFunc(combined, func() { s.vm.Interrupt(combined.Err()); close(interrupted) })
-	defer func() {
-		if !stop() {
-			<-interrupted
-		}
-		s.vm.ClearInterrupt()
-	}()
-	err := fn()
-	if combined.Err() != nil {
-		s.cancel()
-		return combined.Err()
-	}
+	err := eventloop.Interruptible(combined, s.vm, func() error {
+		return eventloop.Describe(s.vm, fn())
+	})
 	if err != nil {
 		s.cancel()
 	}

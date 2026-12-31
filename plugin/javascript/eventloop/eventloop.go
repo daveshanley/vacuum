@@ -86,7 +86,8 @@ func (e *EventLoop) Runtime() *goja.Runtime {
 //
 // Run blocks until:
 //   - All pending jobs are processed, and no more work is queued
-//   - The context is cancelled (timeout or explicit cancellation)
+//   - The context is cancelled (timeout or explicit cancellation), which also
+//     interrupts JavaScript that is still running
 //   - An error occurs during execution
 func (e *EventLoop) Run(ctx context.Context, fn func(*goja.Runtime) (goja.Value, error)) (goja.Value, error) {
 	if !atomic.CompareAndSwapInt32(&e.running, 0, 1) {
@@ -103,19 +104,16 @@ func (e *EventLoop) Run(ctx context.Context, fn func(*goja.Runtime) (goja.Value,
 	atomic.StoreInt32(&e.pendingOps, 0)
 	e.stopChan = make(chan struct{})
 
-	result, err := fn(e.vm)
-	if err != nil {
-		return nil, err
-	}
-
-	if loopErr := e.runLoop(ctx); loopErr != nil {
-		if errors.Is(loopErr, context.DeadlineExceeded) || errors.Is(loopErr, context.Canceled) {
-			return result, loopErr
+	var result goja.Value
+	err := Interruptible(ctx, e.vm, func() error {
+		var fnErr error
+		if result, fnErr = fn(e.vm); fnErr != nil {
+			result = nil
+			return fnErr
 		}
-		return nil, loopErr
-	}
-
-	return result, nil
+		return e.runLoop(ctx)
+	})
+	return result, err
 }
 
 // runLoop processes jobs until there's nothing left to do or context is canceled
@@ -128,7 +126,11 @@ func (e *EventLoop) runLoop(ctx context.Context) error {
 	go func() {
 		select {
 		case <-ctx.Done():
+			// The loop checks the context and starts waiting under this lock, so
+			// taking it here means the wake-up cannot fall between the two.
+			e.jobQueueLock.Lock()
 			e.jobCond.Broadcast()
+			e.jobQueueLock.Unlock()
 		case <-done:
 			// runLoop finished, exit goroutine
 		}

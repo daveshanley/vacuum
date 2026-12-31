@@ -1,9 +1,13 @@
 package motor
 
 import (
+	"context"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/daveshanley/vacuum/model"
 	"github.com/daveshanley/vacuum/rulesets"
@@ -230,4 +234,83 @@ func TestRuleMessageTemplatesConcurrentCustomTargets(t *testing.T) {
 		}
 		result.Release()
 	}
+}
+
+// repeatedFinding reports the same node many times, as a custom function can.
+type repeatedFinding struct{ findings int }
+
+func (repeatedFinding) GetSchema() model.RuleFunctionSchema {
+	return model.RuleFunctionSchema{Name: "repeated"}
+}
+func (repeatedFinding) GetCategory() string { return model.FunctionCategoryCustomJS }
+func (f repeatedFinding) RunRule(nodes []*yaml.Node, _ model.RuleFunctionContext) []model.RuleFunctionResult {
+	results := make([]model.RuleFunctionResult, f.findings)
+	for i := range results {
+		results[i] = model.RuleFunctionResult{Message: "original error", StartNode: nodes[0], EndNode: nodes[0]}
+	}
+	return results
+}
+
+func applyRepeatedFinding(t *testing.T, value string, findings int) []model.RuleFunctionResult {
+	t.Helper()
+	rule := &model.Rule{Id: "template", Message: "{{value}}", Given: "$.value", Severity: "warn", Then: model.RuleAction{Function: "repeated"}}
+	result := ApplyRulesToRuleSet(&RuleSetExecution{Spec: []byte("value: " + value + "\n"), SkipDocumentCheck: true, Timeout: time.Minute, RuleSet: &rulesets.RuleSet{Rules: map[string]*model.Rule{"template": rule}}, CustomFunctions: map[string]model.RuleFunction{"repeated": repeatedFinding{findings}}})
+	t.Cleanup(result.Release)
+	require.Empty(t, result.Errors)
+	require.NotEmpty(t, result.Results)
+	return result.Results
+}
+
+func TestRuleMessageValueIsCut(t *testing.T) {
+	long := strings.Repeat("a", maxMessageValueLength)
+	wide := strings.Repeat("é", maxMessageValueLength)
+	for _, tc := range []struct{ name, value, want string }{
+		{"at the limit", long, long},
+		{"over the limit", long + "a", long + "..."},
+		{"characters, not bytes", wide, wide},
+		{"between characters", wide + "é", wide + "..."},
+		{"container", `{key: "` + long + `"}`, `{"key":"` + long[:maxMessageValueLength-len(`{"key":"`)] + "..."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, applyRepeatedFinding(t, tc.value, 1)[0].Message)
+		})
+	}
+}
+
+// 1,000 findings on one large value used to hold a copy each, and to encode a
+// mapping again for every one of them.
+func TestRuleMessageValueIsSharedBetweenFindings(t *testing.T) {
+	var mapping strings.Builder
+	for i := range 2_000 {
+		fmt.Fprintf(&mapping, "\n  key%d: some text", i)
+	}
+	for name, value := range map[string]string{"scalar": strings.Repeat("a", 1<<20), "mapping": mapping.String()} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			applyRepeatedFinding(t, value, 1_000)
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(200<<20))
+		})
+	}
+}
+
+func TestRuleMessagesStopWithTheRule(t *testing.T) {
+	execution, cancel := context.WithCancel(context.Background())
+	node := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "text"}
+	results := repeatedFinding{2}.RunRule([]*yaml.Node{node}, model.RuleFunctionContext{})
+	unfinished := false
+	ctx := ruleContext{rule: &model.Rule{Id: "template", Message: "{{value}}"}, specNode: node, executionContext: execution, unfinished: &unfinished}
+	format := func(results []model.RuleFunctionResult) {
+		formatRuleMessages(ctx, model.RuleAction{}, []*yaml.Node{node}, results, nil, nil, map[*yaml.Node]string{})
+	}
+
+	format(results[:1])
+	require.Equal(t, "text", results[0].Message)
+	require.False(t, unfinished)
+
+	cancel()
+	format(results[1:])
+	require.Equal(t, "original error", results[1].Message)
+	require.True(t, unfinished, "a half formatted rule must not be reported as complete")
 }

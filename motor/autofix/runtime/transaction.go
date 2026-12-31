@@ -48,6 +48,7 @@ type State struct {
 	results   []model.RuleFunctionResult
 	locked    bool
 	failed    bool
+	stopped   bool // the context ended before every finding was handled
 }
 
 // clone copies a graph once per original node, preserving cycles and aliases.
@@ -101,6 +102,7 @@ func Apply(ctx Context, results []model.RuleFunctionResult, rfc *model.RuleFunct
 		}
 		if !state.locked {
 			if !acquireAutoFixGate(ctx) {
+				state.stopped = true
 				return
 			}
 			state.locked = true
@@ -109,6 +111,7 @@ func Apply(ctx Context, results []model.RuleFunctionResult, rfc *model.RuleFunct
 			state.root = state.clone(ctx.Root)
 		}
 		if ctx.Context != nil && ctx.Context.Err() != nil {
+			state.stopped = true
 			return
 		}
 		// Only the canonical root is serialized. External or synthetic targets
@@ -172,20 +175,27 @@ func Release(ctx Context) {
 
 // Commit publishes a successful rule transaction only after claiming
 // the run guard. Failed callbacks retain findings without publishing their edits.
-func Commit(ctx Context) {
+// It reports false when the context ended first, so that findings are missing.
+func Commit(ctx Context) bool {
 	s := ctx.State
-	if s == nil || !s.locked {
-		return
+	if s == nil {
+		return true
+	}
+	if s.stopped {
+		return false
+	}
+	if !s.locked {
+		return true
 	}
 	if s.failed {
 		*ctx.Results = append(*ctx.Results, s.results...)
-		return
+		return true
 	}
 	if ctx.Context != nil && ctx.Context.Err() != nil {
-		return
+		return false
 	}
 	if !ctx.BeginSharedWork() {
-		return
+		return false
 	}
 
 	// Translate private graph links back to caller-owned nodes. Only changed
@@ -242,7 +252,7 @@ func Commit(ctx Context) {
 	}
 	if len(updates) == 0 {
 		*ctx.Results = append(*ctx.Results, s.results...)
-		return
+		return true
 	}
 	for _, update := range updates {
 		*update.target = update.value
@@ -254,6 +264,7 @@ func Commit(ctx Context) {
 			ctx.Logger.Debug("Auto-fix applied", "ruleId", ctx.Rule.Id, "path", result.Path)
 		}
 	}
+	return true
 }
 
 func sameAutoFixNode(a, b *yaml.Node) bool {

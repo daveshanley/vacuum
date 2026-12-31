@@ -148,7 +148,7 @@ When adding or changing flags, check every command surface that shares the behav
 - For AsyncAPI, preserve `RuleFunctionContext.AsyncAPI`, libasyncapi diagnostics, node-path mapping, and the default ruleset selection path. Reports, stats, snippets, and diagnostics should remain first-class outputs.
 - For JSON Schema, preserve the schema-only Doctor path, libopenapi index/rolodex reference behavior, and low-level YAML/JSON node fidelity. Line/column, snippets, JSONPath output, and `$ref` diagnostics depend on that stack.
 - Do not remove or weaken panic recovery, timeouts, lookup timeouts, or circular-reference controls without focused tests.
-- For custom JS functions, keep fetch security defaults intact: HTTPS only unless `--allow-http`, and private network access only with `--allow-private-networks`.
+- For custom JS functions, keep fetch security defaults intact: HTTPS only unless `--allow-http`, and private network access only with `--allow-private-networks`. `require` loads files from the functions folder only.
 
 ## HTML Report UI
 

@@ -6,6 +6,7 @@ package openapi
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,8 +80,13 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 		validationTimeout = 10 * time.Second // Default: 10 seconds
 	}
 
-	// create a timeout context for the entire validation process
-	ctx, cancel := context.WithTimeout(context.Background(), validationTimeout)
+	// create a timeout context for the entire validation process. It also ends with
+	// the rule, so nothing is started for a rule that has been given up on.
+	parentCtx := ruleContext.ExecutionContext
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, validationTimeout)
 	defer cancel()
 
 	opts := ruleContext.GetOptionsStringMap()
@@ -135,8 +141,30 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 		return result
 	}
 
-	var expLock sync.Mutex
+	// expLock keeps the validation of parameter, header and media type examples
+	// serial. resultsLock is only ever held to add or read results, so they can be
+	// read while a validation that cannot be interrupted is still running.
+	var expLock, resultsLock sync.Mutex
 	var wg sync.WaitGroup
+
+	addResults := func(found []model.RuleFunctionResult) {
+		if len(found) == 0 {
+			return
+		}
+		resultsLock.Lock()
+		defer resultsLock.Unlock()
+		results = append(results, found...)
+	}
+
+	// validateInTurn waits for the previous validation, then runs this one unless
+	// time ran out while it waited.
+	validateInTurn := func(validate func() []model.RuleFunctionResult) {
+		expLock.Lock()
+		defer expLock.Unlock()
+		if ctx.Err() == nil {
+			addResults(validate())
+		}
+	}
 
 	// helper function to spawn workers with context and concurrency control
 	spawnWorker := func(work func()) {
@@ -273,6 +301,9 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 
 			if !valid {
 				for _, r := range validationErrors {
+					if message, ok := exampleNotChecked(r); ok {
+						rx = append(rx, buildResult(message, path, keyNode, node, s))
+					}
 					for _, err := range r.SchemaValidationErrors {
 						reason := formatExampleValidationReason(err, node)
 						result := buildResult(vacuumUtils.SuppliedOrDefault(ruleContext.Rule.Message, reason),
@@ -342,15 +373,11 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 							s, s, s.Value.GoLow().Examples.Value[x].ValueNode,
 							s.Value.GoLow().Examples.GetKeyNode(), getValidationSchema, example)
 
-						if result != nil {
-							expLock.Lock()
-							results = append(results, result...)
-							expLock.Unlock()
-						}
+						addResults(result)
 					}
 				}
 
-				if s.Value.Example != nil {
+				if s.Value.Example != nil && ctx.Err() == nil {
 
 					isRef, _, _ := utils.IsNodeRefValue(s.Value.Example)
 					ref := s.Value.Example
@@ -369,11 +396,7 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 
 					result := validateSchema(nil, "", "example", s, s, s.Value.Example,
 						s.Value.GoLow().Example.GetKeyNode(), getValidationSchema, example)
-					if result != nil {
-						expLock.Lock()
-						results = append(results, result...)
-						expLock.Unlock()
-					}
+					addResults(result)
 				}
 			})
 		}
@@ -391,6 +414,9 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 	) []model.RuleFunctionResult {
 		var rx []model.RuleFunctionResult
 		for _, r := range validationErrors {
+			if message, ok := exampleNotChecked(r); ok {
+				rx = append(rx, buildResult(message, path, keyNode, valueNode, schema))
+			}
 			for _, err := range r.SchemaValidationErrors {
 				reason := formatExampleValidationReason(err, valueNode)
 				result := buildResult(
@@ -456,7 +482,7 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 		validatorFunc exampleValidatorFunc,
 	) []model.RuleFunctionResult {
 		var rx []model.RuleFunctionResult
-		for examplesPairs := examples.First(); examplesPairs != nil; examplesPairs = examplesPairs.Next() {
+		for examplesPairs := examples.First(); examplesPairs != nil && ctx.Err() == nil; examplesPairs = examplesPairs.Next() {
 			example := examplesPairs.Value()
 			exampleKey := examplesPairs.Key()
 
@@ -505,18 +531,16 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 
 				if p.Value.Examples.Len() >= 1 && p.SchemaProxy != nil {
 					jsonValidator := createJSONValidator(p.SchemaProxy.Schema, version)
-					expLock.Lock()
-					if p.Value.Examples != nil && p.Value.Examples.Len() > 0 {
-						results = append(results, parseExamples(p.SchemaProxy.Schema, p, p.Value.Examples, jsonValidator)...)
-					}
-					expLock.Unlock()
+					validateInTurn(func() []model.RuleFunctionResult {
+						return parseExamples(p.SchemaProxy.Schema, p, p.Value.Examples, jsonValidator)
+					})
 				} else {
 					if p.Value.Example != nil && p.SchemaProxy != nil {
 						jsonValidator := createJSONValidator(p.SchemaProxy.Schema, version)
-						expLock.Lock()
-						results = append(results, parseExample(p.SchemaProxy.Schema, p, p.Value.Example,
-							p.Value.GoLow().Example.GetKeyNode(), jsonValidator)...)
-						expLock.Unlock()
+						validateInTurn(func() []model.RuleFunctionResult {
+							return parseExample(p.SchemaProxy.Schema, p, p.Value.Example,
+								p.Value.GoLow().Example.GetKeyNode(), jsonValidator)
+						})
 					}
 				}
 			})
@@ -536,16 +560,16 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 
 				if h.Value.Examples.Len() >= 1 && h.Schema != nil {
 					jsonValidator := createJSONValidator(h.Schema.Schema, version)
-					expLock.Lock()
-					results = append(results, parseExamples(h.Schema.Schema, h, h.Value.Examples, jsonValidator)...)
-					expLock.Unlock()
+					validateInTurn(func() []model.RuleFunctionResult {
+						return parseExamples(h.Schema.Schema, h, h.Value.Examples, jsonValidator)
+					})
 				} else {
 					if h.Value.Example != nil && h.Schema != nil {
 						jsonValidator := createJSONValidator(h.Schema.Schema, version)
-						expLock.Lock()
-						results = append(results, parseExample(h.Schema.Schema, h, h.Value.Example,
-							h.Value.GoLow().Example.GetKeyNode(), jsonValidator)...)
-						expLock.Unlock()
+						validateInTurn(func() []model.RuleFunctionResult {
+							return parseExample(h.Schema.Schema, h, h.Value.Example,
+								h.Value.GoLow().Example.GetKeyNode(), jsonValidator)
+						})
 					}
 				}
 			})
@@ -574,9 +598,9 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 					} else {
 						exampleValidator = createJSONValidator(mt.SchemaProxy.Schema, version)
 					}
-					expLock.Lock()
-					results = append(results, parseExamples(mt.SchemaProxy.Schema, mt, mt.Value.Examples, exampleValidator)...)
-					expLock.Unlock()
+					validateInTurn(func() []model.RuleFunctionResult {
+						return parseExamples(mt.SchemaProxy.Schema, mt, mt.Value.Examples, exampleValidator)
+					})
 				} else {
 					if mt.Value.Example != nil && mt.SchemaProxy != nil {
 						var exampleValidator exampleValidatorFunc
@@ -585,10 +609,10 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 						} else {
 							exampleValidator = createJSONValidator(mt.SchemaProxy.Schema, version)
 						}
-						expLock.Lock()
-						results = append(results, parseExample(mt.SchemaProxy.Schema, mt, mt.Value.Example,
-							mt.Value.GoLow().Example.GetKeyNode(), exampleValidator)...)
-						expLock.Unlock()
+						validateInTurn(func() []model.RuleFunctionResult {
+							return parseExample(mt.SchemaProxy.Schema, mt, mt.Value.Example,
+								mt.Value.GoLow().Example.GetKeyNode(), exampleValidator)
+						})
 					}
 				}
 			})
@@ -610,17 +634,28 @@ func (es ExamplesSchema) RunRule(_ []*yaml.Node, ruleContext model.RuleFunctionC
 				"completed", atomic.LoadInt32(&completedWorkers))
 		}
 	case <-ctx.Done():
-		// timeout occurred - return whatever results we have
+		// timeout occurred - return whatever results we have. A validation that is
+		// still running may add to results, so return a copy it cannot reach.
+		resultsLock.Lock()
+		found := slices.Clone(results)
+		resultsLock.Unlock()
 		if ruleContext.Logger != nil {
 			ruleContext.Logger.Warn("ExamplesSchema validation timeout",
 				"timeout", validationTimeout,
 				"active", atomic.LoadInt32(&activeWorkers),
 				"completed", atomic.LoadInt32(&completedWorkers),
-				"results", len(results))
+				"results", len(found))
 		}
+		return found
 	}
 
 	return results
+}
+
+// exampleNotChecked says why an example could not be checked against a schema that names an address outside the document.
+func exampleNotChecked(err *errors.ValidationError) (string, bool) {
+	address, ok := vacuumUtils.SchemaAddressNotLoaded(err)
+	return fmt.Sprintf("example is not checked: its schema uses `%s`, which is not part of the document", address), ok
 }
 
 // cloneSchemaForExampleValidation rebuilds a schema from copied YAML nodes so

@@ -327,6 +327,24 @@ func (r *FixReview) PreviewOutput(choices []FixChoice, output FixOutputOptions) 
 	return r.previewPlan(plan, indexes, output)
 }
 
+// Candidate applies selected fixes in memory without running another lint, and
+// returns the document they make. Like Draft, it verifies nothing and grants no
+// write authority: Preview must verify the complete selection before its
+// candidate is written. Call it to compare what part of a verified selection
+// changes, such as one fix alone, without paying for a lint of each part.
+func (r *FixReview) Candidate(choices []FixChoice) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.baseline == nil {
+		return nil, fmt.Errorf("fix review is closed")
+	}
+	plan, err := r.planChoices(choices)
+	if err != nil {
+		return nil, err
+	}
+	return repair.Apply(r.execution.SpecFileName, r.execution.Spec, plan)
+}
+
 // PreviewProposals verifies operations written outside vacuum, such as by an
 // editor or another program, against the findings they claim to resolve. The
 // candidate passes every gate a built-in repair passes: each named finding must
@@ -457,6 +475,7 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 	overrides := make(map[string]json.RawMessage)
 	seen := make(map[int]bool)
 	targetsSeen := make(map[string]string)
+	chosenAt := make(map[string][]int)
 	for _, choice := range choices {
 		if choice.Index < 0 || choice.Index >= len(r.choices) || seen[choice.Index] {
 			return repair.Plan{}, fmt.Errorf("invalid or repeated fix selection %d", choice.Index)
@@ -472,6 +491,7 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 		if choice.Value != nil {
 			value = *choice.Value
 		}
+		chosenAt[targetKey] = append(chosenAt[targetKey], choice.Index)
 		if previous, exists := targetsSeen[targetKey]; exists {
 			if option.Editable && choice.Value != nil && previous != value {
 				return repair.Plan{}, fmt.Errorf("conflicting proposed values at %s", finding.Pointer)
@@ -555,10 +575,20 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 	for _, target := range plan.Targets {
 		targets[target.Key()] = true
 	}
+	// A selected fix the plan has no place for clashes with another in the selection. Every such fix is named, so
+	// a caller can leave them out and verify the rest in one more pass instead of trying the fixes one at a time.
+	var apart []int
+	var first error
 	for _, finding := range selected {
 		if !targets[finding.Key()] {
-			return repair.Plan{}, fmt.Errorf("selected fix cannot be applied together: %s at %s", finding.RuleID, finding.Pointer)
+			if first == nil {
+				first = fmt.Errorf("selected fix cannot be applied together: %s at %s", finding.RuleID, finding.Pointer)
+			}
+			apart = append(apart, chosenAt[finding.Key()]...)
 		}
+	}
+	if first != nil {
+		return repair.Plan{}, &FixSelectionError{Indexes: apart, Err: first}
 	}
 	return plan, nil
 }
