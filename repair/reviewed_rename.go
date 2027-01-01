@@ -19,17 +19,33 @@ import (
 // data the schema describes, wherever a reference carries it: examples, defaults, constants and enumerations of
 // schemas, and the examples of media types, parameters and headers. renameMigration finds them all, or gives the
 // reason the rename cannot be made safely.
+//
+// One migration serves every rename in a document. What it holds is true whatever the property: which schemas there
+// are, which apply together, and which values each of them describes. A rename then looks only at its own schema and
+// at what that leads to.
 type renameMigration struct {
+	document *reviewIndex
 	nodes    map[string]*yaml.Node
 	paths    map[*yaml.Node]string
-	schema   *yaml.Node
-	old, new string
 	oas2     bool
+	blocked  string            // why nothing in the document can be renamed
+	claimed  map[string]string // names that something outside the schemas depends on, and why
+	schemas  map[*yaml.Node]bool
+	owners   []string                    // what has a schema beside its data, such as a media type
+	wider    map[*yaml.Node][]*yaml.Node // the schemas that apply each schema directly
+	linked   map[*yaml.Node]bool
 	closures map[*yaml.Node][]*yaml.Node
 	walked   map[[2]*yaml.Node]bool
-	moved    map[*yaml.Node]bool
-	data     []string
-	reason   string
+	values   map[*yaml.Node][]*yaml.Node // the objects that each schema is applied to directly
+	applied  renameScope
+}
+
+// renameScope holds the schemas that share their instances with one schema. Findings arrive in the order of their
+// places, so the properties of a schema follow each other and the last scope is the one worth keeping.
+type renameScope struct {
+	schema   *yaml.Node
+	together []*yaml.Node // every schema that applies along with it, itself included, in the order of their places
+	objects  []*yaml.Node // the authored objects that it describes
 }
 
 const (
@@ -87,12 +103,41 @@ func (m *renameMigration) target(n *yaml.Node) *yaml.Node {
 	return m.nodes[pointer]
 }
 
-// closure lists a schema with every schema applied to the same instance along with it: what it refers to, and the
-// members of its compositions and conditions, all the way down.
+// joined lists the schemas that one schema applies to its own instance: what it refers to, and the members of its
+// compositions and conditions.
+func (m *renameMigration) joined(n *yaml.Node) []*yaml.Node {
+	var all []*yaml.Node
+	add := func(x *yaml.Node) {
+		if x != nil && x.Kind == yaml.MappingNode {
+			all = append(all, x)
+		}
+	}
+	add(m.target(n))
+	for _, key := range []string{"allOf", "oneOf", "anyOf"} {
+		if members := field(n, key); members != nil && members.Kind == yaml.SequenceNode {
+			for _, member := range members.Content {
+				add(member)
+			}
+		}
+	}
+	for _, key := range []string{"if", "then", "else"} {
+		add(field(n, key))
+	}
+	return all
+}
+
+// closure lists a schema with every schema applied to the same instance along with it, all the way down.
 func (m *renameMigration) closure(n *yaml.Node) []*yaml.Node {
 	if all, ok := m.closures[n]; ok {
 		return all
 	}
+	all := m.reach(n)
+	m.closures[n] = all
+	return all
+}
+
+// reach lists some schemas with every schema that they apply to the same instance.
+func (m *renameMigration) reach(from ...*yaml.Node) []*yaml.Node {
 	seen := map[*yaml.Node]bool{}
 	var all []*yaml.Node
 	var visit func(*yaml.Node)
@@ -102,27 +147,32 @@ func (m *renameMigration) closure(n *yaml.Node) []*yaml.Node {
 		}
 		seen[x] = true
 		all = append(all, x)
-		visit(m.target(x))
-		for _, key := range []string{"allOf", "oneOf", "anyOf"} {
-			if members := field(x, key); members != nil && members.Kind == yaml.SequenceNode {
-				for _, member := range members.Content {
-					visit(member)
-				}
-			}
-		}
-		for _, key := range []string{"if", "then", "else"} {
-			visit(field(x, key))
+		for _, next := range m.joined(x) {
+			visit(next)
 		}
 	}
-	visit(n)
-	m.closures[n] = all
+	for _, n := range from {
+		visit(n)
+	}
 	return all
 }
 
-// walk follows a value through the schema that describes it and records every mapping that holds the old name
-// as an instance of the renamed schema.
-func (m *renameMigration) walk(schema, value *yaml.Node, pointer string) {
-	if schema == nil || value == nil || m.reason != "" {
+// link records which schemas apply the ones that n leads to.
+func (m *renameMigration) link(n *yaml.Node) {
+	if n == nil || n.Kind != yaml.MappingNode || m.linked[n] {
+		return
+	}
+	m.linked[n] = true
+	for _, next := range m.joined(n) {
+		m.wider[next] = append(m.wider[next], n)
+		m.link(next)
+	}
+}
+
+// walk follows a value through the schema that describes it and records every object against the schema that is
+// applied to it.
+func (m *renameMigration) walk(schema, value *yaml.Node) {
+	if schema == nil || value == nil || m.document.ctx.Err() != nil {
 		return
 	}
 	pair := [2]*yaml.Node{schema, value}
@@ -130,56 +180,46 @@ func (m *renameMigration) walk(schema, value *yaml.Node, pointer string) {
 		return
 	}
 	m.walked[pair] = true
+	if value.Kind == yaml.MappingNode {
+		m.link(schema)
+		m.values[schema] = append(m.values[schema], value)
+	}
 	for _, n := range m.closure(schema) {
 		switch value.Kind {
 		case yaml.MappingNode:
-			if n == m.schema {
-				if _, held := mapIndex(value, m.old); held && !m.moved[value] {
-					if _, taken := mapIndex(value, m.new); taken {
-						m.reason = "normalized example key already exists"
-						return
-					}
-					m.moved[value] = true
-					m.data = append(m.data, pointer)
-				}
-			}
 			properties, patterns, extra := field(n, "properties"), field(n, "patternProperties"), field(n, "additionalProperties")
 			for i := 0; i+1 < len(value.Content); i += 2 {
-				key, at := value.Content[i].Value, pointer+"/"+EscapeToken(value.Content[i].Value)
-				if child := field(properties, key); child != nil {
-					m.walk(child, value.Content[i+1], at)
+				if child := field(properties, value.Content[i].Value); child != nil {
+					m.walk(child, value.Content[i+1])
 					continue
 				}
 				if patterns != nil && patterns.Kind == yaml.MappingNode {
 					for j := 1; j < len(patterns.Content); j += 2 {
-						m.walk(patterns.Content[j], value.Content[i+1], at)
+						m.walk(patterns.Content[j], value.Content[i+1])
 					}
 				}
-				m.walk(extra, value.Content[i+1], at)
+				m.walk(extra, value.Content[i+1])
 			}
 		case yaml.SequenceNode:
 			items, prefix := field(n, "items"), field(n, "prefixItems")
 			for i, element := range value.Content {
-				at := pointer + "/" + strconv.Itoa(i)
 				switch {
 				case prefix != nil && prefix.Kind == yaml.SequenceNode && i < len(prefix.Content):
-					m.walk(prefix.Content[i], element, at)
+					m.walk(prefix.Content[i], element)
 				case items != nil && items.Kind == yaml.SequenceNode:
 					if i < len(items.Content) {
-						m.walk(items.Content[i], element, at)
+						m.walk(items.Content[i], element)
 					}
 				default:
-					m.walk(items, element, at)
+					m.walk(items, element)
 				}
 			}
 		}
 	}
 }
 
-// schemas finds every schema in the document, in a stable order.
-func (m *renameMigration) schemas(root *yaml.Node, pointers []string) []*yaml.Node {
-	seen := map[*yaml.Node]bool{}
-	var all []*yaml.Node
+// find adds every schema that the document has at one of the pointers, or inside or behind a schema there.
+func (m *renameMigration) find(root *yaml.Node, pointers []string) {
 	var add func(*yaml.Node)
 	each := func(n *yaml.Node) {
 		if n == nil {
@@ -197,11 +237,11 @@ func (m *renameMigration) schemas(root *yaml.Node, pointers []string) []*yaml.No
 		}
 	}
 	add = func(n *yaml.Node) {
-		if n == nil || n.Kind != yaml.MappingNode || seen[n] {
+		if n == nil || n.Kind != yaml.MappingNode || m.schemas[n] || m.document.ended(len(m.schemas)) {
 			return
 		}
-		seen[n] = true
-		all = append(all, n)
+		m.schemas[n] = true
+		m.link(n)
 		add(m.target(n))
 		for _, key := range []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "allOf", "oneOf", "anyOf", "prefixItems"} {
 			each(field(n, key))
@@ -223,90 +263,192 @@ func (m *renameMigration) schemas(root *yaml.Node, pointers []string) []*yaml.No
 		add(root)
 	}
 	for _, pointer := range pointers {
-		parts, _ := tokens(pointer)
-		if len(parts) == 0 || renameDataPath(parts) {
-			continue
-		}
-		last := parts[len(parts)-1]
-		switch {
-		case last == "schema":
-			add(m.nodes[pointer])
-		case len(parts) == 3 && parts[0] == "components" && parts[1] == "schemas":
-			add(m.nodes[pointer])
-		case len(parts) == 2 && (parts[0] == "definitions" || parts[0] == "$defs"):
-			add(m.nodes[pointer])
-		}
+		add(m.nodes[pointer])
 	}
-	return all
 }
 
-// reviewedCoordinatedRename renames one schema property and everything written in its name.
-func reviewedCoordinatedRename(root *yaml.Node, nodes map[string]*yaml.Node, schemaPath, old, value string) ([]Operation, string) {
+// newRenameMigration reads what every rename in the document needs to know.
+func newRenameMigration(document *reviewIndex) *renameMigration {
 	m := &renameMigration{
-		nodes: nodes, paths: make(map[*yaml.Node]string, len(nodes)), schema: nodes[schemaPath], old: old, new: value,
-		oas2: field(root, "swagger") != nil, closures: map[*yaml.Node][]*yaml.Node{}, walked: map[[2]*yaml.Node]bool{}, moved: map[*yaml.Node]bool{},
+		document: document, nodes: document.nodes, paths: make(map[*yaml.Node]string, len(document.nodes)),
+		oas2: field(document.root, "swagger") != nil, claimed: map[string]string{}, schemas: map[*yaml.Node]bool{},
+		wider: map[*yaml.Node][]*yaml.Node{}, linked: map[*yaml.Node]bool{}, closures: map[*yaml.Node][]*yaml.Node{}, walked: map[[2]*yaml.Node]bool{}, values: map[*yaml.Node][]*yaml.Node{},
 	}
-	pointers := make([]string, 0, len(nodes))
-	for pointer, node := range nodes {
-		pointers = append(pointers, pointer)
+	claim := func(name, reason string) {
+		if m.claimed[name] == "" {
+			m.claimed[name] = reason
+		}
+	}
+	asyncAPI := field(document.root, "asyncapi") != nil
+	var found []string
+	for i, pointer := range document.pointers() {
+		if document.ended(i) {
+			return m
+		}
+		node := m.nodes[pointer]
 		m.paths[node] = pointer
-	}
-	sort.Strings(pointers)
-
-	// The name must not be one that something outside the schemas depends on.
-	for _, pointer := range pointers {
-		node := nodes[pointer]
 		parts, _ := tokens(pointer)
-		if len(parts) == 0 || renameDataPath(parts) {
+		data, named := renamePath(parts)
+		if data {
 			continue
 		}
-		if parts[len(parts)-1] == "discriminator" {
+		last := ""
+		if len(parts) > 0 {
+			last = parts[len(parts)-1]
+		}
+		// A map of names is not a described value, whatever its members are called.
+		if node.Kind == yaml.MappingNode && (named || !renameNamePositions[last]) {
+			if schema := field(node, "schema"); schema != nil && schema.Kind == yaml.MappingNode {
+				m.owners = append(m.owners, pointer)
+			}
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		if node.Kind == yaml.ScalarNode && node.Value != "" {
+			if m.blocked = m.blocks(last, node.Value, asyncAPI); m.blocked != "" {
+				return m
+			}
+		}
+		if last == "discriminator" {
 			name := node
 			if node.Kind == yaml.MappingNode {
 				name = field(node, "propertyName")
 			}
-			if name != nil && name.Kind == yaml.ScalarNode && name.Value == old {
-				return nil, "property is a discriminator"
+			if name != nil && name.Kind == yaml.ScalarNode {
+				claim(name.Value, "property is a discriminator")
 			}
 		}
 		if node.Kind == yaml.ScalarNode && strings.Contains(node.Value, "#/") {
-			for _, found := range renameRuntimePointer.FindAllStringSubmatch(node.Value, -1) {
-				used, _ := tokens(found[1])
+			for _, match := range renameRuntimePointer.FindAllStringSubmatch(node.Value, -1) {
+				used, _ := tokens(match[1])
 				for _, token := range used {
-					if token == old {
-						return nil, "property is used by a runtime expression"
-					}
+					claim(token, "property is used by a runtime expression")
 				}
 			}
 		}
+		if last == "schema" || len(parts) == 3 && parts[0] == "components" && parts[1] == "schemas" || len(parts) == 2 && (parts[0] == "definitions" || parts[0] == "$defs") {
+			found = append(found, pointer)
+		}
+	}
+	m.find(document.root, found)
+	m.read()
+	return m
+}
+
+// blocks says why a value stops every rename. A rename follows references to find what else is written in the old
+// name, so each must lead somewhere in this document. AsyncAPI keeps its data in places the migration does not read yet.
+func (m *renameMigration) blocks(key, value string, asyncAPI bool) string {
+	switch key {
+	case "$dynamicRef", "$recursiveRef":
+		return renameNeedsLocalReferences
+	case "$ref":
+		pointer, err := url.PathUnescape(strings.TrimPrefix(value, "#"))
+		if !strings.HasPrefix(value, "#") || err != nil || m.nodes[pointer] == nil {
+			return renameNeedsLocalReferences
+		}
+		if asyncAPI {
+			return renameNeedsOpenAPI
+		}
+	}
+	return ""
+}
+
+// read follows all the authored data in the document: what sits beside a schema, and what a schema holds itself.
+func (m *renameMigration) read() {
+	for _, pointer := range m.owners {
+		node := m.nodes[pointer]
+		schema := field(node, "schema")
+		m.walk(schema, field(node, "example"))
+		examples := field(node, "examples")
+		if examples == nil || examples.Kind != yaml.MappingNode {
+			continue
+		}
+		for i := 0; i+1 < len(examples.Content); i += 2 {
+			example := examples.Content[i+1]
+			if m.oas2 {
+				m.walk(schema, example)
+				continue
+			}
+			if named := m.target(example); named != nil {
+				example = named
+			}
+			m.walk(schema, field(example, "value"))
+		}
+	}
+	for schema := range m.schemas {
+		for _, key := range []string{"example", "default", "const"} {
+			m.walk(schema, field(schema, key))
+		}
+		for _, key := range []string{"examples", "enum"} {
+			if values := field(schema, key); values != nil && values.Kind == yaml.SequenceNode {
+				for _, each := range values.Content {
+					m.walk(schema, each)
+				}
+			}
+		}
+	}
+}
+
+// scope finds every schema that has a say in the names of one schema's properties, and every object they name.
+func (m *renameMigration) scope(schema *yaml.Node) renameScope {
+	if m.applied.schema == schema {
+		return m.applied
+	}
+	scope := renameScope{schema: schema}
+	// An instance of a schema that applies this one, at any distance, is an instance of this one too.
+	reaching := map[*yaml.Node]bool{schema: true}
+	described := map[*yaml.Node]bool{}
+	from := []*yaml.Node{schema}
+	for queue := []*yaml.Node{schema}; len(queue) > 0; queue = queue[1:] {
+		for _, object := range m.values[queue[0]] {
+			if !described[object] {
+				described[object] = true
+				scope.objects = append(scope.objects, object)
+			}
+		}
+		for _, wider := range m.wider[queue[0]] {
+			if reaching[wider] {
+				continue
+			}
+			reaching[wider] = true
+			queue = append(queue, wider)
+			if m.schemas[wider] {
+				from = append(from, wider)
+			}
+		}
+	}
+	scope.together = m.reach(from...)
+	sort.Slice(scope.together, func(i, j int) bool { return m.paths[scope.together[i]] < m.paths[scope.together[j]] })
+	m.applied = scope
+	return scope
+}
+
+// member returns the value that an object has under a name.
+func (m *renameMigration) member(object *yaml.Node, name string) *yaml.Node {
+	if object == nil || object.Kind != yaml.MappingNode {
+		return nil
+	}
+	return m.nodes[m.paths[object]+"/"+EscapeToken(name)]
+}
+
+// rename renames one schema property and everything written in its name.
+func (m *renameMigration) rename(schemaPath, old, value string) ([]Operation, string) {
+	// The name must not be one that something outside the schemas depends on.
+	if reason := m.claimed[old]; reason != "" {
+		return nil, reason
 	}
 
 	// Every schema applied to an instance together with this one has a say in the name.
-	all := m.schemas(root, pointers)
-	together := map[*yaml.Node]bool{m.schema: true}
-	for _, candidate := range append([]*yaml.Node{m.schema}, all...) {
-		members := m.closure(candidate)
-		for _, member := range members {
-			if member == m.schema {
-				for _, each := range members {
-					together[each] = true
-				}
-				break
-			}
-		}
-	}
-	applied := make([]*yaml.Node, 0, len(together))
-	for node := range together {
-		applied = append(applied, node)
-	}
-	sort.Slice(applied, func(i, j int) bool { return m.paths[applied[i]] < m.paths[applied[j]] })
+	schema := m.nodes[schemaPath]
+	scope := m.scope(schema)
 	var required []Operation
-	for _, node := range applied {
+	for _, node := range scope.together {
 		properties := field(node, "properties")
-		if node != m.schema && field(properties, old) != nil {
+		if node != schema && m.member(properties, old) != nil {
 			return nil, "property is declared by more than one schema applied together"
 		}
-		if field(properties, value) != nil {
+		if m.member(properties, value) != nil {
 			return nil, "normalized property already exists"
 		}
 		for _, key := range []string{"dependentRequired", "dependentSchemas", "dependencies", "propertyNames", "patternProperties"} {
@@ -319,7 +461,7 @@ func reviewedCoordinatedRename(root *yaml.Node, nodes map[string]*yaml.Node, sch
 			continue
 		}
 		if names.Kind != yaml.SequenceNode {
-			if node == m.schema {
+			if node == schema {
 				return nil, "required must be an array"
 			}
 			continue
@@ -333,66 +475,28 @@ func reviewedCoordinatedRename(root *yaml.Node, nodes map[string]*yaml.Node, sch
 	}
 	sort.Slice(required, func(i, j int) bool { return required[i].Path < required[j].Path })
 
-	// Authored data: what sits beside a schema, and what a schema holds itself.
-	for _, pointer := range pointers {
-		node := nodes[pointer]
-		parts, _ := tokens(pointer)
-		data, named := renamePath(parts)
-		if node.Kind != yaml.MappingNode || data {
+	// Authored data: every object that this schema describes and that holds the old name.
+	var data []string
+	for _, object := range scope.objects {
+		if m.member(object, old) == nil {
 			continue
 		}
-		// A map of names is not a described value, whatever its members are called.
-		if len(parts) > 0 && !named && renameNamePositions[parts[len(parts)-1]] {
-			continue
+		if m.member(object, value) != nil {
+			return nil, "normalized example key already exists"
 		}
-		schema := field(node, "schema")
-		if schema == nil || schema.Kind != yaml.MappingNode {
-			continue
-		}
-		m.walk(schema, field(node, "example"), pointer+"/example")
-		examples := field(node, "examples")
-		if examples == nil || examples.Kind != yaml.MappingNode {
-			continue
-		}
-		for i := 0; i+1 < len(examples.Content); i += 2 {
-			example, at := examples.Content[i+1], pointer+"/examples/"+EscapeToken(examples.Content[i].Value)
-			if m.oas2 {
-				m.walk(schema, example, at)
-				continue
-			}
-			if named := m.target(example); named != nil {
-				example, at = named, m.paths[named]
-			}
-			m.walk(schema, field(example, "value"), at+"/value")
-		}
-	}
-	for _, schema := range all {
-		pointer := m.paths[schema]
-		for _, key := range []string{"example", "default", "const"} {
-			m.walk(schema, field(schema, key), pointer+"/"+key)
-		}
-		for _, key := range []string{"examples", "enum"} {
-			if values := field(schema, key); values != nil && values.Kind == yaml.SequenceNode {
-				for i, each := range values.Content {
-					m.walk(schema, each, pointer+"/"+key+"/"+strconv.Itoa(i))
-				}
-			}
-		}
-	}
-	if m.reason != "" {
-		return nil, m.reason
+		data = append(data, m.paths[object])
 	}
 
 	ops := []Operation{{Op: "move", From: schemaPath + "/properties/" + EscapeToken(old), Path: schemaPath + "/properties/" + EscapeToken(value)}}
 	ops = append(ops, required...)
 	// A value inside another that is renamed too goes first, while the way to it still holds.
-	sort.Slice(m.data, func(i, j int) bool {
-		if len(m.data[i]) != len(m.data[j]) {
-			return len(m.data[i]) > len(m.data[j])
+	sort.Slice(data, func(i, j int) bool {
+		if len(data[i]) != len(data[j]) {
+			return len(data[i]) > len(data[j])
 		}
-		return m.data[i] < m.data[j]
+		return data[i] < data[j]
 	})
-	for _, pointer := range m.data {
+	for _, pointer := range data {
 		ops = append(ops, Operation{Op: "move", From: pointer + "/" + EscapeToken(old), Path: pointer + "/" + EscapeToken(value)})
 	}
 	return ops, ""

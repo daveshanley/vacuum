@@ -279,13 +279,18 @@ func repairIntegrityDefects(result *motor.RuleSetExecutionResult, options ...*mo
 			}
 			add("schema", nil, path, detail)
 		}
+		// Every failure of one validation holds the same tree of errors, so each tree is read once.
+		read := make(map[*schemaengine.ValidationError]bool)
 		for _, v := range validation {
 			if len(v.SchemaValidationErrors) == 0 {
 				add("schema", nil, "", v.Message+": "+v.Reason)
 			}
 			for _, f := range v.SchemaValidationErrors {
 				if f.OriginalJsonSchemaError != nil {
-					leaves(f.OriginalJsonSchemaError)
+					if !read[f.OriginalJsonSchemaError] {
+						read[f.OriginalJsonSchemaError] = true
+						leaves(f.OriginalJsonSchemaError)
+					}
 					continue
 				}
 				path := ""

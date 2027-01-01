@@ -82,7 +82,7 @@ func planFixesWithPolicy(execution *motor.RuleSetExecution, options *motor.Execu
 	}
 	baseline.Results = utils.FilterIgnoredResultsWithOptions(baseline.Results, e.RepairIgnores, utils.IgnoreMatcherOptions{RootNode: e.CanonicalDocument, SpecBytes: e.Spec, LookupTimeout: e.NodeLookupTimeout})
 	baseline.RepairIgnoresApplied = true
-	findings, err := baselineRepairFindings(baseline, cache)
+	findings, err := baselineRepairFindings(baseline, options, cache)
 	if err != nil {
 		return plan, baseline, err
 	}
@@ -93,9 +93,10 @@ func planFixesWithPolicy(execution *motor.RuleSetExecution, options *motor.Execu
 		}
 		return plan, baseline, nil
 	}
-	plan, err = repair.BuiltinPlan(execution.SpecFileName, execution.Spec, findings)
+	ctx := repairContext(options)
+	plan, err = repair.BuiltinPlanContext(ctx, execution.SpecFileName, execution.Spec, findings)
 	if err == nil {
-		plan, err = repair.ApplyPolicy(plan, execution.Spec, findings, policy)
+		plan, err = repair.ApplyPolicyContext(ctx, plan, execution.Spec, findings, policy)
 	}
 	plan.Sources = sourceHashes
 	return plan, baseline, err
@@ -181,11 +182,11 @@ func verifyRepairCandidate(execution *motor.RuleSetExecution, plan repair.Plan, 
 		return fail(err)
 	}
 	filterRepairCandidateIgnores(before, after, correspondence)
-	beforeFindings, err := baselineRepairFindings(before, cache)
+	beforeFindings, err := baselineRepairFindings(before, options, cache)
 	if err != nil {
 		return fail(err)
 	}
-	afterFindings, err := repairFindings(e, after.Index, after.Results)
+	afterFindings, err := repairFindings(repairContext(options), e, after.Index, after.Results)
 	if err != nil {
 		return fail(err)
 	}
@@ -272,7 +273,7 @@ func diagnosticIdentity(r model.RuleFunctionResult) string {
 
 // repairFindings maps each finding to the authored node that a repair would edit. The index is the one that the
 // results came from. It may be nil when no finding is located away from the node its function was given.
-func repairFindings(execution *motor.RuleSetExecution, idx *index.SpecIndex, results []model.RuleFunctionResult) ([]repair.Finding, error) {
+func repairFindings(ctx context.Context, execution *motor.RuleSetExecution, idx *index.SpecIndex, results []model.RuleFunctionResult) ([]repair.Finding, error) {
 	root := execution.CanonicalDocument
 	if root == nil {
 		var err error
@@ -284,6 +285,9 @@ func repairFindings(execution *motor.RuleSetExecution, idx *index.SpecIndex, res
 	locations := repair.IndexLocations(root)
 	var findings []repair.Finding
 	for i, r := range results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		id := r.RuleId
 		if id == "" && r.Rule != nil {
 			id = r.Rule.Id
@@ -497,7 +501,7 @@ func runRepairs(execution *motor.RuleSetExecution, options *motor.ExecutionOptio
 	for _, target := range verified.Verified {
 		selected[target.Key()] = true
 	}
-	locations, _ := baselineRepairFindings(before, cache)
+	locations, _ := baselineRepairFindings(before, options, cache)
 	for _, location := range locations {
 		if location.Unavailable == "" && selected[location.Key()] {
 			result := before.Results[location.Index]
@@ -533,10 +537,14 @@ func repairRunOptions(options *motor.ExecutionOptions) (*motor.ExecutionOptions,
 	return &copy, cancel
 }
 func repairCanceled(options *motor.ExecutionOptions) error {
+	return repairContext(options).Err()
+}
+
+func repairContext(options *motor.ExecutionOptions) context.Context {
 	if options != nil && options.Context != nil {
-		return options.Context.Err()
+		return options.Context
 	}
-	return nil
+	return context.Background()
 }
 
 func repairIgnoreScopes(root *yaml.Node) map[string]map[string]bool {

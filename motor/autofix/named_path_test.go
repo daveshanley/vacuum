@@ -4,6 +4,7 @@
 package autofix
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,7 +80,7 @@ function runRule() { return [{ message: "bad title", path: "$.info.version" }]; 
 			require.Empty(t, result.Errors)
 			require.Len(t, result.Results, 1)
 			require.Equal(t, 4, result.Results[0].StartNode.Line)
-			findings, err := repairFindings(result.RuleSetExecution, result.Index, result.Results)
+			findings, err := repairFindings(context.Background(), result.RuleSetExecution, result.Index, result.Results)
 			require.NoError(t, err)
 			require.Len(t, findings, 1)
 			require.Equal(t, pointer, findings[0].Pointer)

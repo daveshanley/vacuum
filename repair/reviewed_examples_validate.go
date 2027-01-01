@@ -37,7 +37,8 @@ func ValidateReviewedExamples(data []byte, plan Plan) error {
 	}
 	root := doc.Content[0]
 	nodes := sourceNodes(root)
-	checked := make(map[string]bool)
+	// An example covers a target in its own place, below it, or around it.
+	checked, around := make(map[string]bool), make(map[string]bool)
 	for _, op := range plan.Operations {
 		if op.Op != "add" && op.Op != "replace" {
 			continue
@@ -82,14 +83,14 @@ func ValidateReviewedExamples(data []byte, plan Plan) error {
 			return fmt.Errorf("proposed example at %s does not satisfy its schema: %w", op.Path, err)
 		}
 		checked[op.Path] = true
+		for path := op.Path; !around[path]; path = path[:max(strings.LastIndexByte(path, '/'), 0)] {
+			around[path] = true
+		}
 	}
 	for _, target := range targets {
-		covered := false
-		for path := range checked {
-			if overlaps(path, target.Pointer) {
-				covered = true
-				break
-			}
+		covered := around[target.Pointer]
+		for path := target.Pointer; path != "" && !covered; path = path[:max(strings.LastIndexByte(path, '/'), 0)] {
+			covered = checked[path]
 		}
 		if !covered {
 			return fmt.Errorf("proposed example target cannot be validated: %s", target.Pointer)

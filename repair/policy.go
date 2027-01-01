@@ -5,6 +5,7 @@ package repair
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -194,8 +195,17 @@ func localPolicyPath(base, path string) string {
 // ApplyPolicy extends a built-in plan with missing fields supplied by policy.
 // Existing conflicting values are retained and the repair is declined.
 func ApplyPolicy(plan Plan, data []byte, findings []Finding, policy *Policy) (Plan, error) {
+	return ApplyPolicyContext(context.Background(), plan, data, findings, policy)
+}
+
+// ApplyPolicyContext is ApplyPolicy for a caller that can stop waiting. When ctx
+// ends it returns the context's error, and the plan is incomplete.
+func ApplyPolicyContext(ctx context.Context, plan Plan, data []byte, findings []Finding, policy *Policy) (Plan, error) {
 	if policy == nil {
 		return plan, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return plan, err
 	}
 	findings = orderedFindings(findings)
 	plan.PolicyHash = policy.hash
@@ -235,7 +245,11 @@ func ApplyPolicy(plan Plan, data []byte, findings []Finding, policy *Policy) (Pl
 		}
 	}
 	source := localPolicyPath("", plan.Source)
+	supplied := make(map[string]bool)
 	for _, f := range findings {
+		if err := ctx.Err(); err != nil {
+			return plan, err
+		}
 		if f.Unavailable != "" {
 			continue
 		}
@@ -300,14 +314,17 @@ func ApplyPolicy(plan Plan, data []byte, findings []Finding, policy *Policy) (Pl
 			for _, op := range ops {
 				plan.Absent = append(plan.Absent, op.Path)
 			}
-			remaining := plan.Declined[:0]
-			for _, declined := range plan.Declined {
-				if declined.Target.Key() != f.Key() {
-					remaining = append(remaining, declined)
-				}
-			}
-			plan.Declined = remaining
+			supplied[f.Key()] = true
 		}
+	}
+	if len(supplied) > 0 {
+		remaining := plan.Declined[:0]
+		for _, declined := range plan.Declined {
+			if !supplied[declined.Target.Key()] {
+				remaining = append(remaining, declined)
+			}
+		}
+		plan.Declined = remaining
 	}
 	return plan, nil
 }
