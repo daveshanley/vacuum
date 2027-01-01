@@ -30,7 +30,7 @@ require (
 	github.com/pb33f/libopenapi v0.45.5
 	github.com/pb33f/libopenapi-validator v0.17.1
 	github.com/pb33f/testify v0.1.1
-	github.com/sergi/go-diff v1.4.0
+	github.com/sergi/go-diff v1.4.5
 	github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.10
