@@ -4,7 +4,9 @@
 package openapi
 
 import (
+	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1702,4 +1704,45 @@ components:
 	assert.Len(t, res, 1)
 	assert.Equal(t, "example violates `not`: value must not be >= `10`", res[0].Message)
 	assert.Equal(t, "$.components.schemas['CheckMin'].example", res[0].Path)
+}
+
+// A rule that has run out of time starts no further validation. One that is
+// already running cannot be interrupted, and must not share results with the caller.
+func TestExamplesSchema_StopsWithItsRule(t *testing.T) {
+	var yml strings.Builder
+	yml.WriteString("openapi: 3.1.0\npaths: {}\ncomponents:\n  schemas:\n    Slow:\n      type: string\n      pattern: '(?:[ab]?){200}c$'\n      examples:\n")
+	text := strings.Repeat("ab", 1<<9)
+	for range 30 {
+		yml.WriteString("        - " + text + "\n")
+	}
+	document, err := libopenapi.NewDocument([]byte(yml.String()))
+	assert.NoError(t, err)
+	m, _ := document.BuildV3Model()
+	rule := buildOpenApiTestRuleAction("$", "examples_schema", "", nil)
+	ctx := buildOpenApiTestContext(model.CastToRuleAction(rule.Then), nil)
+	ctx.Document = document
+	ctx.DrDocument = drModel.NewDrDocument(m)
+	ctx.Rule = &rule
+	ctx.ValidationTimeout = time.Minute
+
+	started := time.Now()
+	assert.Len(t, ExamplesSchema{}.RunRule(nil, ctx), 30)
+	whole := time.Since(started)
+
+	ended, end := context.WithCancel(context.Background())
+	end()
+	ctx.ExecutionContext = ended
+	assert.Empty(t, ExamplesSchema{}.RunRule(nil, ctx))
+
+	idle := runtime.NumGoroutine()
+	ended, end = context.WithTimeout(context.Background(), whole/10)
+	defer end()
+	ctx.ExecutionContext = ended
+	started = time.Now()
+	found := ExamplesSchema{}.RunRule(nil, ctx)
+	assert.Less(t, len(found), 30)
+	for runtime.NumGoroutine() > idle && time.Since(started) < whole {
+		time.Sleep(time.Millisecond)
+	}
+	assert.Less(t, time.Since(started), whole/2, "validations are still being started")
 }

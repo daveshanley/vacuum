@@ -4,6 +4,7 @@
 package repair
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -33,8 +34,17 @@ func (f Finding) Key() string {
 // BuiltinPlan proposes guarded edits for reported built-in findings. Unhandled
 // or ambiguous findings remain explicit declines; no rule is disabled or ignored.
 func BuiltinPlan(source string, data []byte, findings []Finding) (Plan, error) {
+	return BuiltinPlanContext(context.Background(), source, data, findings)
+}
+
+// BuiltinPlanContext is BuiltinPlan for a caller that can stop waiting. When ctx
+// ends it returns the context's error, and the plan is incomplete.
+func BuiltinPlanContext(ctx context.Context, source string, data []byte, findings []Finding) (Plan, error) {
 	findings = orderedFindings(findings)
 	plan := NewPlan(source, data)
+	if err := ctx.Err(); err != nil {
+		return plan, err
+	}
 	parsed, err := ParseDocument(data)
 	if err != nil {
 		return plan, err
@@ -47,35 +57,21 @@ func BuiltinPlan(source string, data []byte, findings []Finding) (Plan, error) {
 	// Duplicate paths must be addressed before the JSON pointer model is usable.
 	for _, f := range findings {
 		if f.RuleID == "duplicate-paths" && f.Unavailable == "" {
-			paths := field(root, "paths")
-			if paths == nil || paths.Kind != yaml.MappingNode {
-				continue
+			plan.KeyRemovals, err = duplicatePathRemovals(ctx, field(root, "paths"))
+			if err != nil {
+				return plan, err
 			}
-			for j := len(paths.Content) - 2; j >= 2; j -= 2 {
-				for i := 0; i < j; i += 2 {
-					if paths.Content[i].Value != paths.Content[j].Value || paths.Content[i].Tag != paths.Content[j].Tag {
-						continue
-					}
-					same, err := equalNodes(paths.Content[i+1], paths.Content[j+1])
-					if err == nil && same && uncommented(paths.Content[j]) && uncommented(paths.Content[j+1]) {
-						value, err := raw(paths.Content[j+1])
-						if err != nil {
-							return plan, err
-						}
-						plan.KeyRemovals = append(plan.KeyRemovals, KeyRemoval{Parent: "/paths", Index: j / 2, Key: paths.Content[j].Value, Value: value})
-						break
-					}
+			if len(plan.KeyRemovals) == 0 {
+				// The removals come from the document, so another finding has none either.
+				break
+			}
+			plan.Targets = append(plan.Targets, Target{RuleID: f.RuleID, DiagnosticCode: f.Code, Code: "path-duplicate-identical", Pointer: f.Pointer})
+			for _, other := range findings {
+				if other.RuleID != f.RuleID || other.Pointer != f.Pointer {
+					plan.Declined = append(plan.Declined, Declined{Target: Target{RuleID: other.RuleID, DiagnosticCode: other.Code, Pointer: other.Pointer}, Reason: "duplicate mapping keys must be repaired first"})
 				}
 			}
-			if len(plan.KeyRemovals) > 0 {
-				plan.Targets = append(plan.Targets, Target{RuleID: f.RuleID, DiagnosticCode: f.Code, Code: "path-duplicate-identical", Pointer: f.Pointer})
-				for _, other := range findings {
-					if other.RuleID != f.RuleID || other.Pointer != f.Pointer {
-						plan.Declined = append(plan.Declined, Declined{Target: Target{RuleID: other.RuleID, DiagnosticCode: other.Code, Pointer: other.Pointer}, Reason: "duplicate mapping keys must be repaired first"})
-					}
-				}
-				return plan, nil
-			}
+			return plan, nil
 		}
 	}
 	if err := validateTree(root, make(map[*yaml.Node]bool)); err != nil {
@@ -87,14 +83,19 @@ func BuiltinPlan(source string, data []byte, findings []Finding) (Plan, error) {
 	nodes := sourceNodes(root)
 	conflicts := &editIndex{}
 	references := hasRef(root)
+	sequences := make(sequenceRepairs)
+	groups := make(proposalKeys)
 	seen := make(map[string]bool)
 	for _, f := range findings {
+		if err := ctx.Err(); err != nil {
+			return plan, err
+		}
 		t := Target{RuleID: f.RuleID, DiagnosticCode: f.Code, Pointer: f.Pointer}
 		if f.Unavailable != "" {
 			plan.Declined = append(plan.Declined, Declined{Target: t, Reason: f.Unavailable})
 			continue
 		}
-		ops, keys, code, reason := builtin(root, f, references, nodes)
+		ops, keys, code, reason := builtin(root, f, references, nodes, sequences)
 		t.Code = code
 		if len(ops) == 0 && len(keys) == 0 {
 			if reason == "" {
@@ -103,11 +104,11 @@ func BuiltinPlan(source string, data []byte, findings []Finding) (Plan, error) {
 			plan.Declined = append(plan.Declined, Declined{Target: t, Reason: reason})
 			continue
 		}
-		encoded, _ := json.Marshal(struct {
-			Ops  []Operation
-			Keys []KeyTagEdit
-		}{ops, keys})
-		key := string(encoded)
+		key := groups.of(ops)
+		if len(keys) > 0 {
+			encoded, _ := json.Marshal(keys)
+			key += "\x00" + string(encoded)
+		}
 		plan.Targets = append(plan.Targets, t)
 		if seen[key] {
 			continue
@@ -146,6 +147,82 @@ func BuiltinPlan(source string, data []byte, findings []Finding) (Plan, error) {
 	}
 	return plan, nil
 }
+
+// duplicatePathRemovals removes each path that repeats an earlier one exactly. Paths that only share a name are left.
+func duplicatePathRemovals(ctx context.Context, paths *yaml.Node) ([]KeyRemoval, error) {
+	if paths == nil || paths.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	type name struct{ value, tag string }
+	places := make(map[name][]int)
+	for i := 0; i < len(paths.Content); i += 2 {
+		key := name{paths.Content[i].Value, paths.Content[i].Tag}
+		places[key] = append(places[key], i)
+	}
+	var removals []KeyRemoval
+	for j := len(paths.Content) - 2; j >= 2; j -= 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for _, i := range places[name{paths.Content[j].Value, paths.Content[j].Tag}] {
+			if i >= j {
+				break
+			}
+			same, err := equalNodes(paths.Content[i+1], paths.Content[j+1])
+			if err == nil && same && uncommented(paths.Content[j]) && uncommented(paths.Content[j+1]) {
+				value, err := raw(paths.Content[j+1])
+				if err != nil {
+					return removals, err
+				}
+				removals = append(removals, KeyRemoval{Parent: "/paths", Index: j / 2, Key: paths.Content[j].Value, Value: value})
+				break
+			}
+		}
+	}
+	return removals, nil
+}
+
+// proposalKeys tells groups of operations apart by what they do. Findings can share one group, and a group can hold
+// a large part of the document, so each is encoded once.
+type proposalKeys map[*Operation]string
+
+func (k proposalKeys) of(ops []Operation) string {
+	if len(ops) == 0 {
+		return ""
+	}
+	key, ok := k[&ops[0]]
+	if !ok {
+		encoded, _ := json.Marshal(ops)
+		key = string(encoded)
+		k[&ops[0]] = key
+	}
+	return key
+}
+
+// sequenceRepairs holds the repairs that put a whole sequence right. Every finding about the same sequence has the
+// same one, so it is worked out for the first of them.
+type sequenceRepairs map[sequenceRepairKey]sequenceRepair
+
+type sequenceRepairKey struct {
+	sequence *yaml.Node
+	code     string
+}
+
+type sequenceRepair struct {
+	ops    []Operation
+	reason string
+}
+
+func (s sequenceRepairs) of(sequence *yaml.Node, code string, propose func() ([]Operation, string)) ([]Operation, string) {
+	key := sequenceRepairKey{sequence, code}
+	known, ok := s[key]
+	if !ok {
+		known.ops, known.reason = propose()
+		s[key] = known
+	}
+	return known.ops, known.reason
+}
+
 func overlaps(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") || a == "" || b == ""
 }
@@ -212,7 +289,7 @@ func hasRef(n *yaml.Node) bool {
 	}
 	return false
 }
-func builtin(root *yaml.Node, f Finding, references bool, nodes map[string]*yaml.Node) ([]Operation, []KeyTagEdit, string, string) {
+func builtin(root *yaml.Node, f Finding, references bool, nodes map[string]*yaml.Node, sequences sequenceRepairs) ([]Operation, []KeyTagEdit, string, string) {
 	var sequence *yaml.Node
 	path := f.Pointer
 	code := ""
@@ -259,32 +336,9 @@ func builtin(root *yaml.Node, f Finding, references bool, nodes map[string]*yaml
 		if len(n.Content) > 1000 {
 			return nil, nil, "", "sorting more than 1000 tags requires review"
 		}
-		indices := make([]int, len(n.Content))
-		for i, tag := range n.Content {
-			if name := field(tag, "name"); name == nil || name.Tag != "!!str" {
-				return nil, nil, "", "tag names must be strings"
-			}
-			indices[i] = i
-		}
-		sort.SliceStable(indices, func(i, j int) bool {
-			return field(n.Content[indices[i]], "name").Value < field(n.Content[indices[j]], "name").Value
-		})
-		current := make([]int, len(indices))
-		for i := range current {
-			current[i] = i
-		}
-		var ops []Operation
-		for target, wanted := range indices {
-			pos := target
-			for current[pos] != wanted {
-				pos++
-			}
-			if pos == target {
-				continue
-			}
-			ops = append(ops, Operation{Op: "move", From: p + "/" + strconv.Itoa(pos), Path: p + "/" + strconv.Itoa(target)})
-			copy(current[target+1:pos+1], current[target:pos])
-			current[target] = wanted
+		ops, reason := sequences.of(n, "tags-order", func() ([]Operation, string) { return sortedTags(n, p) })
+		if reason != "" {
+			return nil, nil, "", reason
 		}
 		return ops, nil, "tags-order", ""
 	case "operation-success-response":
@@ -359,6 +413,44 @@ func builtin(root *yaml.Node, f Finding, references bool, nodes map[string]*yaml
 	if references {
 		return nil, nil, code, "removing entries in a referenced document requires review"
 	}
+	ops, reason := sequences.of(sequence, "duplicates", func() ([]Operation, string) { return withoutDuplicates(sequence, path) })
+	return ops, nil, code, reason
+}
+
+// sortedTags moves tags into the order of their names.
+func sortedTags(tags *yaml.Node, path string) ([]Operation, string) {
+	indices := make([]int, len(tags.Content))
+	for i, tag := range tags.Content {
+		if name := field(tag, "name"); name == nil || name.Tag != "!!str" {
+			return nil, "tag names must be strings"
+		}
+		indices[i] = i
+	}
+	sort.SliceStable(indices, func(i, j int) bool {
+		return field(tags.Content[indices[i]], "name").Value < field(tags.Content[indices[j]], "name").Value
+	})
+	current := make([]int, len(indices))
+	for i := range current {
+		current[i] = i
+	}
+	var ops []Operation
+	for target, wanted := range indices {
+		pos := target
+		for current[pos] != wanted {
+			pos++
+		}
+		if pos == target {
+			continue
+		}
+		ops = append(ops, Operation{Op: "move", From: path + "/" + strconv.Itoa(pos), Path: path + "/" + strconv.Itoa(target)})
+		copy(current[target+1:pos+1], current[target:pos])
+		current[target] = wanted
+	}
+	return ops, ""
+}
+
+// withoutDuplicates removes the members of a sequence that repeat an earlier one.
+func withoutDuplicates(sequence *yaml.Node, path string) ([]Operation, string) {
 	// Canonical typed values group duplicates in linear traversal order. Verify
 	// equality inside each bucket so encoding mistakes cannot remove data.
 	seenValues := make(map[string][]int)
@@ -366,16 +458,16 @@ func builtin(root *yaml.Node, f Finding, references bool, nodes map[string]*yaml
 	for j, value := range sequence.Content {
 		v, err := jsonValue(value)
 		if err != nil {
-			return nil, nil, code, err.Error()
+			return nil, err.Error()
 		}
 		key, err := canonicalValue(v)
 		if err != nil {
-			return nil, nil, code, err.Error()
+			return nil, err.Error()
 		}
 		for _, i := range seenValues[key] {
 			eq, err := equalNodes(sequence.Content[i], value)
 			if err != nil {
-				return nil, nil, code, err.Error()
+				return nil, err.Error()
 			}
 			if eq && uncommented(value) {
 				duplicates = append(duplicates, j)
@@ -390,8 +482,7 @@ func builtin(root *yaml.Node, f Finding, references bool, nodes map[string]*yaml
 	for i := len(duplicates) - 1; i >= 0; i-- {
 		ops = append(ops, Operation{Op: "remove", Path: path + "/" + strconv.Itoa(duplicates[i])})
 	}
-
-	return ops, nil, code, ""
+	return ops, ""
 }
 func parameterAt(nodes map[string]*yaml.Node, path string) (*yaml.Node, string) {
 	for {

@@ -218,7 +218,7 @@ func openLintTargets(ctx ruleContext, action model.RuleAction, node *yaml.Node) 
 	if expression != "$" && !strings.HasPrefix(expression, "$.") && !strings.HasPrefix(expression, "$[") {
 		expression = "$." + expression
 	}
-	targets, err := findRuleGivenNodes(node, expression, ctx.nodeLookupTimeout, ctx.ruleJSONPathCache, ctx.contract)
+	targets, err := findRuleGivenNodes(ctx.executionContext, node, expression, ctx.nodeLookupTimeout, ctx.ruleJSONPathCache, ctx.contract)
 	if err != nil {
 		return nil, fmt.Errorf("field %q: %w", action.Field, err)
 	}
@@ -692,12 +692,14 @@ func relocateOpenLintResolvedContainers(results []model.RuleFunctionResult, rolo
 	}
 }
 
-// setRootResultPaths recovers authored paths for resolved findings. Keep only
-// finding positions, and skip the tree walk entirely for unresolved rules.
+// setRootResultPaths recovers authored paths for resolved findings, except those
+// whose function named a path. Keep only finding positions, and skip the tree
+// walk entirely for unresolved rules.
 func (locations *openLintSourceLocations) setRootResultPaths(root *yaml.Node, results []model.RuleFunctionResult, resolveAll bool) {
 	eligible := func(result *model.RuleFunctionResult) bool {
 		return result.StartNode != nil && (resolveAll || result.Rule != nil && result.Rule.Resolved) &&
-			(result.Origin == nil || locations.roots[result.Origin.AbsoluteLocation])
+			(result.Origin == nil || locations.roots[result.Origin.AbsoluteLocation]) &&
+			!resultPathIsNamed(result)
 	}
 	wanted := make(map[openLintSourceNode]string)
 	for i := range results {

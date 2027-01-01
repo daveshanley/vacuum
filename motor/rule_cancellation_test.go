@@ -448,3 +448,32 @@ func waitForRuleWorkers(t *testing.T, execution *RuleSetExecution) {
 		t.Fatal("detached rule did not exit")
 	}
 }
+
+// A callback that is still running when its rule times out has its edits thrown
+// away with the findings they were for, so the rule has to be reported.
+func TestAutoFixThatOutlivesItsRuleIsReported(t *testing.T) {
+	const spec = "openapi: 3.1.0\ninfo: {title: a, version: 1.0.0}\npaths: {}\n"
+	slow := func(id string) *model.Rule {
+		return &model.Rule{
+			Id: id, Given: "$.info", Severity: model.SeverityError, Type: rulesets.Validation,
+			RuleCategory: model.RuleCategories[model.CategoryValidation], AutoFixFunction: "fix",
+			Then: model.RuleAction{Field: "license", Function: "truthy"},
+		}
+	}
+	for range 40 {
+		execution := &RuleSetExecution{
+			RuleSet: &rulesets.RuleSet{Rules: map[string]*model.Rule{"a": slow("a"), "b": slow("b")}},
+			Spec:    []byte(spec), SilenceLogs: true, ApplyAutoFixes: true, Timeout: 4 * time.Millisecond,
+			AutoFixFunctions: map[string]model.AutoFixFunction{
+				"fix": func(node, _ *yaml.Node, _ *model.RuleFunctionContext) (*yaml.Node, error) {
+					time.Sleep(4 * time.Millisecond)
+					return node, nil
+				},
+			},
+		}
+		result := ApplyRulesToRuleSet(execution)
+		waitForRuleWorkers(t, execution)
+		require.Len(t, result.Results, 2-len(result.Errors), "%v", result.Errors)
+		result.ReleaseOwnedResources()
+	}
+}

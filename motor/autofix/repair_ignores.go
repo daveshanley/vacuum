@@ -23,6 +23,15 @@ func filterRepairCandidateIgnores(before, after *motor.RuleSetExecutionResult, c
 	matcher := utils.NewIgnoreMatcher(original.RepairIgnores, utils.IgnoreMatcherOptions{RootNode: original.CanonicalDocument, SpecBytes: original.Spec, LookupTimeout: original.NodeLookupTimeout})
 	filtered := make([]model.RuleFunctionResult, 0, len(after.Results))
 	for _, result := range after.Results {
+		rule := result.RuleId
+		if rule == "" && result.Rule != nil {
+			rule = result.Rule.Id
+		}
+		// Finding where a result was in the original reads the document, so do it only when an ignore can match.
+		if len(original.RepairIgnores[rule]) == 0 {
+			filtered = append(filtered, result)
+			continue
+		}
 		mapped := result
 		mapped.Path = originalRepairPath(result.Path, original.CanonicalDocument, after.RuleSetExecution.CanonicalDocument, changes)
 		mapped.Paths = make([]string, len(result.Paths))

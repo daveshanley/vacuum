@@ -2,13 +2,16 @@ package motor
 
 import (
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/daveshanley/vacuum/model"
+	"github.com/daveshanley/vacuum/model/reports"
 	vacuumUtils "github.com/daveshanley/vacuum/utils"
 	"github.com/pb33f/go-yaml"
+	"github.com/pb33f/jsonpath/pkg/jsonpath"
 	"github.com/pb33f/libopenapi/index"
 )
 
@@ -54,6 +57,71 @@ func resultPathHasRecursiveOrFilterSelector(path string) bool {
 	path = strings.TrimSpace(path)
 	return strings.Contains(path, "..") ||
 		strings.Contains(path, "[?")
+}
+
+// resultPathIsNamed reports whether the function that made the finding named one place for it. A path with a
+// selector in it names no single place. Nor does a path handed on from a core function, which could not know
+// where its input came from: that is the given path, the first of several given paths, or "unknown".
+func resultPathIsNamed(result *model.RuleFunctionResult) bool {
+	if result == nil || result.NamedPath == "" || result.NamedPath == "unknown" {
+		return false
+	}
+	if result.Rule != nil {
+		if given := resultGivenPaths(result.Rule); len(given) > 1 && slices.Contains(given, result.NamedPath) {
+			return false
+		}
+	}
+	if !resultPathHasSelectorSyntax(result.NamedPath) {
+		return true
+	}
+	// A literal key can hold selector characters, such as content['*/*'].
+	parsed, err := jsonpath.NewPath(result.NamedPath)
+	return err == nil && parsed.IsSingular()
+}
+
+// locateNamedPaths moves each finding whose function named a path from the node the function was given to the node at
+// that path. A path that leads nowhere in the document the rule ran on leaves the finding where it was.
+func locateNamedPaths(ctx ruleContext) {
+	for i := range *ctx.ruleResults {
+		// Findings of a rule that ran out of time are not reported. Fixes that were made are, whatever the time.
+		if !ctx.applyAutoFixes && ctx.contextEnded() {
+			return
+		}
+		result := &(*ctx.ruleResults)[i]
+		if !resultPathIsNamed(result) {
+			result.NamedPath = ""
+			continue
+		}
+		_, _, node := ruleMessageLocation(ctx.specNode, result.NamedPath, ctx.schemaPathCache)
+		if node == nil || node.Line == 0 || node == result.StartNode {
+			continue
+		}
+		if result.RepairNode == nil {
+			result.RepairNode = result.StartNode
+		}
+		result.StartNode, result.EndNode = node, node
+		position := reports.RangeItem{Line: node.Line, Char: node.Column}
+		result.Range = reports.Range{Start: position, End: position}
+		result.Origin = nil // Found again from the new node.
+	}
+}
+
+// keepNamedPaths restores the path a function named where an earlier step replaced it with the path of the node
+// the function was given. Aliases found for that node are kept only if the named path is one of them.
+func keepNamedPaths(results []model.RuleFunctionResult) {
+	for i := range results {
+		result := &results[i]
+		if result.Path == result.NamedPath || !resultPathIsNamed(result) ||
+			vacuumUtils.CanonicalResultPath(result.Path) == vacuumUtils.CanonicalResultPath(result.NamedPath) {
+			continue
+		}
+		result.Path = result.NamedPath
+		if resultPathListContains(result.Paths, result.NamedPath) {
+			result.Paths = buildResolvedComponentResultPaths(result.NamedPath, result.Paths)
+		} else {
+			result.Paths, result.PathsTruncated = nil, false
+		}
+	}
 }
 
 func resultPathIsFallbackSelector(result *model.RuleFunctionResult, path string) bool {
@@ -187,8 +255,9 @@ func finalizeResultPaths(
 	pathIndexes := make(map[*index.SpecIndex]*vacuumUtils.NodePathIndex)
 
 	// Result path finalization is order-sensitive: expand aliases first, repair
-	// selector fallbacks, collapse duplicate alias results, then trim redundant
-	// field aliases that only appear after collapse.
+	// selector fallbacks, collapse duplicate alias results, trim redundant field
+	// aliases that only appear after collapse, then put back any path a function
+	// named, since every earlier step works from the node the function was given.
 	if aliasRoot != nil && needsAliasedResultPathCompletion(results) {
 		completeAliasedResultPathsFromGiven(results, aliasRoot, rolodex, expandedAliases)
 	}
@@ -213,6 +282,7 @@ func finalizeResultPaths(
 	}
 	upgradeTerminalKeySelectorPaths(results, cache)
 	dropRedundantAdditionalPropertiesFieldAliasesFromResults(results, rolodex, pathIndexes)
+	keepNamedPaths(results)
 	return results
 }
 
@@ -2335,6 +2405,9 @@ func uniqueResultPathCount(path string, paths []string) int {
 	return len(seen)
 }
 
+// aliasedResultKey identifies the copies of one finding that come from reaching its node through several references.
+// Those copies differ in Path, so Path cannot be part of the key. A path the function named can: the function sees the
+// same node on each visit and names the same path, so different named paths are different findings.
 func aliasedResultKey(result *model.RuleFunctionResult) (string, bool) {
 	if result == nil {
 		return "", false
@@ -2343,6 +2416,9 @@ func aliasedResultKey(result *model.RuleFunctionResult) (string, bool) {
 	ruleID := result.RuleId
 	if ruleID == "" && result.Rule != nil {
 		ruleID = result.Rule.Id
+	}
+	if resultPathIsNamed(result) {
+		ruleID += "\x00" + result.NamedPath
 	}
 
 	if result.Origin != nil && result.Origin.AbsoluteLocation != "" && result.Origin.Line > 0 && result.Origin.Column > 0 {
@@ -2375,6 +2451,18 @@ func mergeAliasedResult(primary, duplicate *model.RuleFunctionResult, cache *res
 		return
 	}
 
+	// Copies share a named path, and the given node's path is not an alias of it.
+	if !resultPathIsNamed(primary) {
+		mergeAliasedResultPaths(primary, duplicate, cache)
+	}
+
+	if primary.Origin == nil && duplicate.Origin != nil {
+		primary.Origin = duplicate.Origin
+	}
+	primary.PathsTruncated = primary.PathsTruncated || duplicate.PathsTruncated
+}
+
+func mergeAliasedResultPaths(primary, duplicate *model.RuleFunctionResult, cache *resultPathCache) {
 	canonicalPath := primary.Path
 	if cache != nil && !primary.KeyTarget && !resultUsesResolvedComponentAliases(primary) {
 		if path, found := cache.canonicalPathForResult(primary); found {
@@ -2394,11 +2482,6 @@ func mergeAliasedResult(primary, duplicate *model.RuleFunctionResult, cache *res
 	} else {
 		primary.Paths = nil
 	}
-
-	if primary.Origin == nil && duplicate.Origin != nil {
-		primary.Origin = duplicate.Origin
-	}
-	primary.PathsTruncated = primary.PathsTruncated || duplicate.PathsTruncated
 }
 
 func upgradeTerminalKeySelectorPaths(results []model.RuleFunctionResult, cache *resultPathCache) {

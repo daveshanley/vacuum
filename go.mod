@@ -22,13 +22,13 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/json-iterator/go v1.1.12
 	github.com/muesli/termenv v0.16.0
-	github.com/pb33f/doctor v0.0.91
+	github.com/pb33f/doctor v0.0.94-0.20261231205554-1cbae132b838
 	github.com/pb33f/go-yaml v0.2.0
-	github.com/pb33f/jsonpath v0.8.5
+	github.com/pb33f/jsonpath v0.8.6-0.20261230182656-7f44d531f515
 	github.com/pb33f/jsonschema/v6 v6.1.0
 	github.com/pb33f/libasyncapi v0.0.7
-	github.com/pb33f/libopenapi v0.45.5
-	github.com/pb33f/libopenapi-validator v0.17.1
+	github.com/pb33f/libopenapi v0.46.1-0.20261231204811-171131f5a247
+	github.com/pb33f/libopenapi-validator v0.17.2-0.20261231204546-21c37782e0df
 	github.com/pb33f/testify v0.1.1
 	github.com/sergi/go-diff v1.4.0
 	github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8
@@ -45,7 +45,6 @@ require (
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
-	github.com/a-h/templ v0.3.1070 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
 	github.com/aymerick/douceur v0.2.0 // indirect
@@ -64,6 +63,7 @@ require (
 	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/go-openapi/jsonpointer v1.0.4 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.4+incompatible // indirect
+	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/css v1.0.1 // indirect

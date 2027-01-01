@@ -8,6 +8,22 @@ import (
 	"strings"
 )
 
+// hasResourceScope reports whether a part of a document identifies itself as a schema resource.
+func hasResourceScope(n *yaml.Node) bool {
+	for i, child := range n.Content {
+		if n.Kind == yaml.MappingNode && i%2 == 0 {
+			if child.Value == "$id" || child.Value == "$dynamicAnchor" {
+				return true
+			}
+			continue
+		}
+		if hasResourceScope(child) {
+			return true
+		}
+	}
+	return false
+}
+
 func reviewedLocalReference(root *yaml.Node, nodes map[string]*yaml.Node, f Finding) ([]Operation, string) {
 	owner, path := reviewedOwner(nodes, f.Pointer)
 	ref := field(owner, "$ref")
@@ -52,10 +68,8 @@ func reviewedLocalReference(root *yaml.Node, nodes map[string]*yaml.Node, f Find
 		}
 		// Local root references keep their scope. Nested resource identifiers need a
 		// resolver-aware transform instead of copying schema resources.
-		for p, n := range nodes {
-			if strings.HasPrefix(p, targetPath+"/") && (strings.HasSuffix(p, "/$id") || strings.HasSuffix(p, "/$dynamicAnchor")) && n != nil {
-				return nil, "operation contains nested schema resource scope"
-			}
+		if hasResourceScope(target) {
+			return nil, "operation contains nested schema resource scope"
 		}
 		return []Operation{{Op: "copy", From: targetPath, Path: path}}, ""
 	}

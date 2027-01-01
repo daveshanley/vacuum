@@ -5,6 +5,7 @@ package autofix
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,6 +120,8 @@ type FixReview struct {
 
 // NewFixReview lints one snapshot and derives supported repair proposals.
 // It performs no writes. Unsupported findings remain visible with reasons.
+// When the context of the options ends, or their RunTimeout passes, it stops and
+// returns the context's error.
 func NewFixReview(execution *motor.RuleSetExecution, options *motor.ExecutionOptions) (*FixReview, error) {
 	return NewFixReviewWithPolicy(execution, options, nil)
 }
@@ -135,24 +138,25 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 	r.options.ReportFunctionErrors = true
 	checked, cancel := repairRunOptions(&r.options)
 	defer cancel()
+	ctx := checked.Context
 	var err error
 	r.proposal, r.baseline, err = planFixesWithPolicy(r.execution, checked, policy, &r.cache)
 	if err != nil {
 		r.Close()
 		return nil, err
 	}
-	r.findings, err = baselineRepairFindings(r.baseline, &r.cache)
+	r.findings, err = baselineRepairFindings(r.baseline, checked, &r.cache)
 	if err != nil {
 		r.Close()
 		return nil, err
 	}
 	originalProposal := r.proposal
-	reviewPlan, err := repair.ReviewedPlanWithSources(r.execution.SpecFileName, r.execution.Spec, r.findings, r.reviewSourceNodes())
+	reviewPlan, err := repair.ReviewedPlanContext(ctx, r.execution.SpecFileName, r.execution.Spec, r.findings, r.reviewSourceNodes())
 	if err != nil {
 		r.Close()
 		return nil, err
 	}
-	reviewPlan, err = repair.ApplyPolicy(reviewPlan, r.execution.Spec, r.findings, policy)
+	reviewPlan, err = repair.ApplyPolicyContext(ctx, reviewPlan, r.execution.Spec, r.findings, policy)
 	if err != nil {
 		r.Close()
 		return nil, err
@@ -184,6 +188,9 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 		declined[d.Target.Key()] = d.Reason
 	}
 	root := r.baseline.RuleSetExecution.CanonicalDocument
+	nodes := fixNodeIndex(root)
+	writes := proposedWrites(r.proposal.Operations)
+	values := make(sharedValues)
 	var usedIDs map[string]bool
 	var usedDescriptions map[string]bool
 	for _, name := range r.fields {
@@ -198,6 +205,10 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 	r.findings = make([]repair.Finding, 0, len(findings))
 	seenChoices := make(map[string]bool)
 	for _, finding := range findings {
+		if err := ctx.Err(); err != nil {
+			r.Close()
+			return nil, err
+		}
 		key := finding.Key()
 		_, hasRecipe := available[key]
 		if finding.Unavailable == "" && (hasRecipe || r.fields[finding.Index] != "" || declined[key] == repair.ExampleInputRequired) {
@@ -217,10 +228,10 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 			option.Generated = target.Code == "reviewed-proposal"
 			option.Description = "Apply " + strings.ReplaceAll(target.Code, "-", " ")
 			option.Reason = ""
-			if op, ok := editableProposalOperation(r.proposal, finding, r.fields[finding.Index], root); ok {
+			if op, ok := editableProposalOperation(r.proposal.ReviewedProposals[key], finding, r.fields[finding.Index], writes, nodes); ok {
 				option.Editable = true
 				option.Generated = true
-				option.Value = string(op.Value)
+				option.Value = values.text(op.Value)
 				option.Description = "Edit proposed JSON value"
 				r.fields[finding.Index] = "$proposal-json"
 				var text string
@@ -244,7 +255,7 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 				option.Description += " as a JSON object"
 			}
 			option.Reason = "Value required"
-			option.Value = suggestedFixValue(name, finding.Pointer, fixNodeAt(root, finding.Pointer), usedIDs)
+			option.Value = suggestedFixValue(name, finding.Pointer, nodes[finding.Pointer], usedIDs)
 			if name == "description" || name == "summary" {
 				if usedDescriptions == nil {
 					usedDescriptions = fixDescriptionValues(root)
@@ -261,7 +272,7 @@ func NewFixReviewWithPolicy(execution *motor.RuleSetExecution, options *motor.Ex
 		}
 		if !option.Available && finding.RuleID == "component-description" &&
 			strings.HasPrefix(fixScalar(root, "openapi"), "3.0.") &&
-			fixNodeAt(fixNodeAt(root, finding.Pointer), "/$ref") != nil {
+			fixNodeAt(nodes[finding.Pointer], "/$ref") != nil {
 			option.Reason = "OpenAPI 3.0 reference metadata must be edited at the referenced source"
 		}
 		r.choices = append(r.choices, option)
@@ -314,7 +325,7 @@ func (r *FixReview) PreviewOutput(choices []FixChoice, output FixOutputOptions) 
 	if r.baseline == nil {
 		return nil, fmt.Errorf("fix review is closed")
 	}
-	plan, err := r.planChoices(choices)
+	plan, err := r.planChoicesContext(repairContext(&r.options), choices)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +336,24 @@ func (r *FixReview) PreviewOutput(choices []FixChoice, output FixOutputOptions) 
 		indexes[i] = choice.Index
 	}
 	return r.previewPlan(plan, indexes, output)
+}
+
+// Candidate applies selected fixes in memory without running another lint, and
+// returns the document they make. Like Draft, it verifies nothing and grants no
+// write authority: Preview must verify the complete selection before its
+// candidate is written. Call it to compare what part of a verified selection
+// changes, such as one fix alone, without paying for a lint of each part.
+func (r *FixReview) Candidate(choices []FixChoice) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.baseline == nil {
+		return nil, fmt.Errorf("fix review is closed")
+	}
+	plan, err := r.planChoices(choices)
+	if err != nil {
+		return nil, err
+	}
+	return repair.Apply(r.execution.SpecFileName, r.execution.Spec, plan)
 }
 
 // PreviewProposals verifies operations written outside vacuum, such as by an
@@ -449,6 +478,10 @@ func (r *FixReview) previewPlan(plan repair.Plan, indexes []int, output FixOutpu
 // planChoices derives providers and policy values from the current selection.
 // The caller holds r.mu and must verify the result before any write.
 func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
+	return r.planChoicesContext(context.Background(), choices)
+}
+
+func (r *FixReview) planChoicesContext(ctx context.Context, choices []FixChoice) (repair.Plan, error) {
 	if len(choices) == 0 {
 		return repair.Plan{}, fmt.Errorf("select at least one fix")
 	}
@@ -457,6 +490,7 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 	overrides := make(map[string]json.RawMessage)
 	seen := make(map[int]bool)
 	targetsSeen := make(map[string]string)
+	chosenAt := make(map[string][]int)
 	for _, choice := range choices {
 		if choice.Index < 0 || choice.Index >= len(r.choices) || seen[choice.Index] {
 			return repair.Plan{}, fmt.Errorf("invalid or repeated fix selection %d", choice.Index)
@@ -472,6 +506,7 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 		if choice.Value != nil {
 			value = *choice.Value
 		}
+		chosenAt[targetKey] = append(chosenAt[targetKey], choice.Index)
 		if previous, exists := targetsSeen[targetKey]; exists {
 			if option.Editable && choice.Value != nil && previous != value {
 				return repair.Plan{}, fmt.Errorf("conflicting proposed values at %s", finding.Pointer)
@@ -522,11 +557,11 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 		}
 		selected = append(selected, finding)
 	}
-	plan, err := repair.ReviewedPlanWithSources(r.execution.SpecFileName, r.execution.Spec, selected, r.reviewSourceNodes())
+	plan, err := repair.ReviewedPlanContext(ctx, r.execution.SpecFileName, r.execution.Spec, selected, r.reviewSourceNodes())
 	if err != nil {
 		return repair.Plan{}, err
 	}
-	plan, err = repair.ApplyPolicy(plan, r.execution.Spec, selected, r.policy)
+	plan, err = repair.ApplyPolicyContext(ctx, plan, r.execution.Spec, selected, r.policy)
 	if err != nil {
 		return repair.Plan{}, err
 	}
@@ -536,7 +571,7 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 		if err != nil {
 			return repair.Plan{}, err
 		}
-		plan, err = repair.ApplyPolicy(plan, r.execution.Spec, selected, policy)
+		plan, err = repair.ApplyPolicyContext(ctx, plan, r.execution.Spec, selected, policy)
 		if err != nil {
 			return repair.Plan{}, err
 		}
@@ -555,10 +590,20 @@ func (r *FixReview) planChoices(choices []FixChoice) (repair.Plan, error) {
 	for _, target := range plan.Targets {
 		targets[target.Key()] = true
 	}
+	// A selected fix the plan has no place for clashes with another in the selection. Every such fix is named, so
+	// a caller can leave them out and verify the rest in one more pass instead of trying the fixes one at a time.
+	var apart []int
+	var first error
 	for _, finding := range selected {
 		if !targets[finding.Key()] {
-			return repair.Plan{}, fmt.Errorf("selected fix cannot be applied together: %s at %s", finding.RuleID, finding.Pointer)
+			if first == nil {
+				first = fmt.Errorf("selected fix cannot be applied together: %s at %s", finding.RuleID, finding.Pointer)
+			}
+			apart = append(apart, chosenAt[finding.Key()]...)
 		}
+	}
+	if first != nil {
+		return repair.Plan{}, &FixSelectionError{Indexes: apart, Err: first}
 	}
 	return plan, nil
 }
@@ -798,6 +843,41 @@ func fixNodeAt(root *yaml.Node, pointer string) *yaml.Node {
 		}
 	}
 	return root
+}
+
+// fixNodeIndex holds what fixNodeAt finds at every pointer. Following pointers from the root one at a time reads the
+// keys of a large mapping, such as the paths, again for each of them.
+func fixNodeIndex(root *yaml.Node) map[string]*yaml.Node {
+	nodes := make(map[string]*yaml.Node)
+	if root != nil && root.Kind == yaml.DocumentNode {
+		if len(root.Content) != 1 {
+			return nodes
+		}
+		root = root.Content[0]
+	}
+	var walk func(*yaml.Node, string)
+	walk = func(n *yaml.Node, pointer string) {
+		if n == nil {
+			return
+		}
+		nodes[pointer] = n
+		switch n.Kind {
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				member := pointer + "/" + repair.EscapeToken(n.Content[i].Value)
+				// A pointer leads to the first of two members with the same key.
+				if _, repeated := nodes[member]; !repeated {
+					walk(n.Content[i+1], member)
+				}
+			}
+		case yaml.SequenceNode:
+			for i, child := range n.Content {
+				walk(child, pointer+"/"+strconv.Itoa(i))
+			}
+		}
+	}
+	walk(root, "")
+	return nodes
 }
 
 func fixScalar(root *yaml.Node, name string) string {

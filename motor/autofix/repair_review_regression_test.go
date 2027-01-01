@@ -4,6 +4,7 @@
 package autofix
 
 import (
+	"context"
 	"testing"
 
 	"github.com/daveshanley/vacuum/motor"
@@ -40,7 +41,7 @@ func TestRepairNodeMustBelongToRoot(t *testing.T) {
 	other, err := repair.ParseDocument([]byte("info:\n  title: Test\n"))
 	require.NoError(t, err)
 	for _, source := range []string{"", "api.yaml"} {
-		findings, err := repairFindings(&motor.RuleSetExecution{CanonicalDocument: root, SpecFileName: source}, []model.RuleFunctionResult{{RuleId: "path-params", StartNode: root.Content[0].Content[0], RepairNode: other.Content[0].Content[1]}})
+		findings, err := repairFindings(context.Background(), &motor.RuleSetExecution{CanonicalDocument: root, SpecFileName: source}, nil, []model.RuleFunctionResult{{RuleId: "path-params", StartNode: root.Content[0].Content[0], RepairNode: other.Content[0].Content[1]}})
 		require.NoError(t, err)
 		require.NotEmpty(t, findings[0].Unavailable)
 		require.Empty(t, findings[0].Pointer)

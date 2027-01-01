@@ -33,7 +33,8 @@ func repairWithPlugins(execution *motor.RuleSetExecution, plan repair.Plan, opti
 		return nil, fmt.Errorf("plugin repair failed: %w", plugins.Errors[0])
 	}
 	if len(plugins.ModifiedSpec) > 0 {
-		locations, err := repairFindings(before.RuleSetExecution, before.Results)
+		ctx := repairContext(options)
+		locations, err := repairFindings(ctx, before.RuleSetExecution, before.Index, before.Results)
 		if err != nil {
 			return nil, err
 		}
@@ -52,7 +53,7 @@ func repairWithPlugins(execution *motor.RuleSetExecution, plan repair.Plan, opti
 		// Diagnostic nodes may be detached snapshots of the input or live nodes
 		// changed by a callback. Resolve snapshots against the unchanged input first.
 		input := &motor.RuleSetExecution{Spec: candidate, SpecFileName: execution.SpecFileName}
-		pluginLocations, err := repairFindings(input, plugins.FixedResults)
+		pluginLocations, err := repairFindings(ctx, input, nil, plugins.FixedResults)
 		if err != nil {
 			return nil, err
 		}
@@ -62,7 +63,7 @@ func repairWithPlugins(execution *motor.RuleSetExecution, plan repair.Plan, opti
 				continue
 			}
 			if liveLocations == nil {
-				liveLocations, err = repairFindings(e, plugins.FixedResults)
+				liveLocations, err = repairFindings(ctx, e, nil, plugins.FixedResults)
 				if err != nil {
 					return nil, err
 				}

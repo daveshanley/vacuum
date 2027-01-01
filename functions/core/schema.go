@@ -345,6 +345,9 @@ func validateNodeAgainstSchema(ctx *model.RuleFunctionContext, schema *highBase.
 			if reason == "" {
 				reason = resErrors[k].Message
 			}
+			if address, ok := vacuumUtils.SchemaAddressNotLoaded(resErrors[k]); ok {
+				reason = fmt.Sprintf("not checked: the schema uses `%s`, which is not part of it", address)
+			}
 			schemaErrors = append(schemaErrors, &validationErrors.SchemaValidationFailure{Reason: reason})
 		}
 

@@ -32,7 +32,6 @@ func TestHarnessCLIIntegration(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "vacuum")
 	build := exec.Command("go", "build", "-o", binary, "..")
-	build.Env = append(os.Environ(), "GOWORK=off")
 	output, err := build.CombinedOutput()
 	require.NoError(t, err, string(output))
 	write := func(name, body string) {

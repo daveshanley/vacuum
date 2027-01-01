@@ -5,6 +5,7 @@ package repair
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"math/big"
@@ -29,7 +30,13 @@ func ReviewedPlan(source string, data []byte, findings []Finding) (Plan, error) 
 // ReviewedPlanWithSources uses already frozen source documents for Arazzo
 // proposals. Source keys are absolute file names or resolved URLs. It performs no I/O.
 func ReviewedPlanWithSources(source string, data []byte, findings []Finding, sources map[string]*yaml.Node) (Plan, error) {
-	plan, err := BuiltinPlan(source, data, findings)
+	return ReviewedPlanContext(context.Background(), source, data, findings, sources)
+}
+
+// ReviewedPlanContext is ReviewedPlanWithSources for a caller that can stop waiting.
+// When ctx ends it returns the context's error, and the plan is incomplete.
+func ReviewedPlanContext(ctx context.Context, source string, data []byte, findings []Finding, sources map[string]*yaml.Node) (Plan, error) {
+	plan, err := BuiltinPlanContext(ctx, source, data, findings)
 	if err != nil || len(plan.KeyRemovals) > 0 {
 		return plan, err
 	}
@@ -42,10 +49,10 @@ func ReviewedPlanWithSources(source string, data []byte, findings []Finding, sou
 		return plan, nil
 	}
 	nodes := sourceNodes(root)
+	document := newReviewIndex(ctx, root, nodes)
 	edits := &editIndex{}
 	appliedValues := make(map[string]Operation)
 	appliedTagAppends := make(map[string]bool)
-	reservedIDs := make(map[string]string)
 	for _, op := range plan.Operations {
 		if op.Op == "add" || op.Op == "replace" {
 			appliedValues[op.Path] = op
@@ -62,9 +69,13 @@ func ReviewedPlanWithSources(source string, data []byte, findings []Finding, sou
 	for _, t := range plan.Targets {
 		available[t.Key()] = true
 	}
+	groups := make(proposalKeys)
 	seen := map[string]bool{}
 	reasons := map[string]string{}
 	for _, f := range orderedFindings(findings) {
+		if err := ctx.Err(); err != nil {
+			return plan, err
+		}
 		key := f.Key()
 		if available[key] || f.Unavailable != "" {
 			continue
@@ -74,7 +85,11 @@ func ReviewedPlanWithSources(source string, data []byte, findings []Finding, sou
 		if f.RuleID == "arazzo-source-type" || f.RuleID == "arazzo-step-operationPath" {
 			ops, reason = reviewedArazzoSource(root, nodes, f, source, sources)
 		} else {
-			ops, reason = reviewedOperations(root, nodes, f, reservedIDs)
+			ops, reason = reviewedOperations(document, f)
+		}
+		// A recipe that was reading the document when the context ended has read only part of it.
+		if err := ctx.Err(); err != nil {
+			return plan, err
 		}
 		if len(ops) == 0 {
 			if reason != "" {
@@ -97,10 +112,12 @@ func ReviewedPlanWithSources(source string, data []byte, findings []Finding, sou
 			}
 			remaining = append(remaining, op)
 		}
-		ops = remaining
+		if len(remaining) < len(ops) {
+			ops = remaining
+		}
 
-		encoded, _ := json.Marshal(ops)
-		if !seen[string(encoded)] {
+		group := groups.of(ops)
+		if !seen[group] {
 			var footprints []string
 			for _, op := range ops {
 				if op.Op == "add" && op.Path == "/tags/-" {
@@ -139,7 +156,7 @@ func ReviewedPlanWithSources(source string, data []byte, findings []Finding, sou
 				}
 			}
 
-			seen[string(encoded)] = true
+			seen[group] = true
 		}
 
 		plan.Targets = append(plan.Targets, Target{RuleID: f.RuleID, DiagnosticCode: f.Code, Code: "reviewed-proposal", Pointer: f.Pointer})
@@ -197,7 +214,8 @@ type reviewedTag struct {
 
 var reviewedScriptTag = regexp.MustCompile(`(?i)</?script`)
 
-func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding, reservedIDs map[string]string) ([]Operation, string) {
+func reviewedOperations(document *reviewIndex, f Finding) ([]Operation, string) {
+	root, nodes := document.root, document.nodes
 	n, p := reviewedOwner(nodes, f.Pointer)
 	switch f.RuleID {
 	case "oas3-missing-example", "oas3-valid-schema-example", "json-schema-examples-valid", "asyncapi-message-examples":
@@ -284,10 +302,8 @@ func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding,
 			if global.Kind != yaml.SequenceNode {
 				return nil, "global tags are invalid"
 			}
-			for _, item := range global.Content {
-				if name := field(item, "name"); name != nil && name.Value == tag.Value {
-					return nil, "global tag already exists"
-				}
+			if document.globalTags()[tag.Value] {
+				return nil, "global tag already exists"
 			}
 		}
 		value := reviewedTag{Name: tag.Value, Description: "Operations for " + tag.Value + "."}
@@ -324,11 +340,7 @@ func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding,
 			if global.Kind != yaml.SequenceNode {
 				return nil, "global tags are invalid"
 			}
-			for _, t := range global.Content {
-				if name := field(t, "name"); name != nil && name.Value == tag {
-					found = true
-				}
-			}
+			found = document.globalTags()[tag]
 		}
 		ops := reviewedSet(n, p, "tags", []string{tag})
 		if !found {
@@ -376,7 +388,7 @@ func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding,
 		}
 		return []Operation{{Op: "remove", Path: p + "/externalValue"}}, ""
 	case "paths-specificity-order":
-		return reviewedPathOrder(root)
+		return document.pathOrder()
 	case "no-$ref-siblings", "path-item-refs":
 		return reviewedLocalReference(root, nodes, f)
 	case "license-url", "asyncapi-info-license-url", "info-license-spdx":
@@ -415,7 +427,7 @@ func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding,
 	case "json-schema-type-constraint-compatible":
 		return reviewedInertConstraint(nodes, f)
 	case "arazzo-advisory", "arazzo-duplicate-id":
-		return reviewedArazzoIdentifier(nodes, f)
+		return reviewedArazzoIdentifier(document, f)
 	case "asyncapi-latest-version":
 		return nil, "a validated version-specific AsyncAPI migration is required; changing only the version label is not a repair"
 	case "migrate-zally-ignore":
@@ -446,27 +458,14 @@ func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding,
 		if !schema || nodes[f.Pointer] == nil {
 			return nil, "unused removal currently requires a root-local schema"
 		}
-		scoped, external := false, false
-		for path, node := range nodes {
-			if strings.HasSuffix(path, "/discriminator") || strings.HasSuffix(path, "/$id") || strings.HasSuffix(path, "/$dynamicRef") || strings.HasSuffix(path, "/$recursiveRef") {
-				scoped = true
-			}
-			if strings.HasSuffix(path, "/$ref") {
-				ref, err := url.PathUnescape(node.Value)
-				if err != nil || !strings.HasPrefix(ref, "#/") {
-					external = true
-					continue
-				}
-				target := strings.TrimPrefix(ref, "#")
-				if target == f.Pointer || strings.HasPrefix(target, f.Pointer+"/") {
-					return nil, "schema has an incoming reference"
-				}
-			}
+		references := document.componentReferences()
+		if references.used[f.Pointer] {
+			return nil, "schema has an incoming reference"
 		}
-		if scoped {
+		if references.scoped {
 			return nil, "schema has scoped or implicit reference semantics"
 		}
-		if external {
+		if references.external {
 			return nil, "unused removal requires a closed local pointer-reference graph"
 		}
 		if !uncommented(nodes[f.Pointer]) {
@@ -571,11 +570,11 @@ func reviewedOperations(root *yaml.Node, nodes map[string]*yaml.Node, f Finding,
 		}
 		return ops, "required properties are already declared"
 	case "camel-case-properties":
-		return reviewedPropertyRename(root, nodes, f)
+		return reviewedPropertyRename(document, f)
 	case "operation-operationId-valid-in-url", "operation-operationId-unique":
-		return reviewedOperationID(root, nodes, f, reservedIDs)
+		return reviewedOperationID(document, f)
 	case "paths-kebab-case", "path-keys-no-trailing-slash", "no-http-verbs-in-path", "path-not-include-query":
-		return reviewedPathRename(root, nodes, f)
+		return reviewedPathRename(document, f)
 	case "asyncapi-3-channel-no-query-nor-fragment":
 		v := nodes[f.Pointer]
 		vp := f.Pointer
@@ -991,49 +990,25 @@ func reviewedIdentifier(value string) string {
 	return strings.Trim(b.String(), "_")
 }
 
-func reviewedOperationID(root *yaml.Node, nodes map[string]*yaml.Node, f Finding, reservedIDs map[string]string) ([]Operation, string) {
-	owner, p := reviewedOwner(nodes, f.Pointer)
+func reviewedOperationID(document *reviewIndex, f Finding) ([]Operation, string) {
+	owner, p := reviewedOwner(document.nodes, f.Pointer)
 	id := field(owner, "operationId")
 	parts, _ := tokens(p)
 	if id == nil || id.Tag != "!!str" || len(parts) != 3 || parts[0] != "paths" {
 		return nil, "local path operation identifier required"
 	}
-	var pointers []string
-	ids := map[string]bool{}
-	definitions := map[string]bool{}
-	occurrences := 0
-	for path, node := range nodes {
-		if !strings.HasSuffix(path, "/operationId") || node.Tag != "!!str" {
-			continue
-		}
-		ps, _ := tokens(path)
-		definition := len(ps) == 4 && ps[0] == "paths" && reviewedHTTPMethod(ps[2])
-		link := len(ps) == 4 && ps[0] == "components" && ps[1] == "links" || len(ps) == 6 && ps[0] == "components" && ps[1] == "responses" && ps[3] == "links" || len(ps) == 8 && (ps[0] == "paths" || ps[0] == "webhooks") && reviewedHTTPMethod(ps[2]) && ps[3] == "responses" && ps[5] == "links"
-		if !definition && !link && reviewedDataPath(ps) {
-			continue
-		}
-		if !definition && !link {
-			return nil, "unrecognized operationId owner requires reference analysis"
-		}
-		if definition {
-			ids[node.Value] = true
-			definitions[path] = true
-			if node.Value == id.Value {
-				occurrences++
-			}
-		}
-		if node.Value == id.Value {
-			pointers = append(pointers, path)
-		}
+	identifiers := document.operationIdentifiers()
+	if identifiers.unrecognized {
+		return nil, "unrecognized operationId owner requires reference analysis"
 	}
-	sort.Strings(pointers)
+	pointers := identifiers.pointers[id.Value]
 	if f.RuleID == "operation-operationId-unique" {
 		for _, path := range pointers {
-			if !definitions[path] {
+			if !identifiers.definitions[path] {
 				return nil, "duplicate operation identifier has ambiguous references"
 			}
 		}
-	} else if occurrences != 1 {
+	} else if identifiers.defined[id.Value] != 1 {
 		return nil, "identifier normalization requires an unambiguous definition"
 	}
 	value := reviewedIdentifier(id.Value)
@@ -1043,8 +1018,8 @@ func reviewedOperationID(root *yaml.Node, nodes map[string]*yaml.Node, f Finding
 	if value == id.Value && f.RuleID != "operation-operationId-unique" {
 		return nil, "identifier already uses supported characters"
 	}
-	base := value
-	for i := 2; ids[value] || reservedIDs[value] != "" && reservedIDs[value] != p; i++ {
+	base, reservedIDs := value, document.reservedIDs
+	for i := 2; identifiers.defined[value] > 0 || reservedIDs[value] != "" && reservedIDs[value] != p; i++ {
 		value = base + "_" + strconv.Itoa(i)
 	}
 	// Include every proposal, even one that will conflict with another edit.
@@ -1062,17 +1037,13 @@ func reviewedOperationID(root *yaml.Node, nodes map[string]*yaml.Node, f Finding
 	return ops, ""
 }
 
-func reviewedPathRename(root *yaml.Node, nodes map[string]*yaml.Node, f Finding) ([]Operation, string) {
+func reviewedPathRename(document *reviewIndex, f Finding) ([]Operation, string) {
 	parts, _ := tokens(f.Pointer)
 	if len(parts) != 2 || parts[0] != "paths" {
 		return nil, "path item source required"
 	}
-	for path, node := range nodes {
-		if strings.HasSuffix(path, "/$ref") || strings.HasSuffix(path, "/$dynamicRef") || strings.HasSuffix(path, "/$recursiveRef") || strings.HasSuffix(path, "/operationRef") {
-			if node.Value != "" {
-				return nil, "path renaming requires a closed reference-free document"
-			}
-		}
+	if document.referencesPaths() {
+		return nil, "path renaming requires a closed reference-free document"
 	}
 	old := parts[1]
 	value := old
@@ -1122,39 +1093,23 @@ func reviewedPathRename(root *yaml.Node, nodes map[string]*yaml.Node, f Finding)
 	if value == old || value == "" {
 		return nil, "path has no supported normalization"
 	}
-	paths := field(root, "paths")
-	if field(paths, value) != nil {
+	target := "/paths/" + EscapeToken(value)
+	if paths := document.nodes["/paths"]; paths != nil && paths.Kind == yaml.MappingNode && document.nodes[target] != nil {
 		return nil, "normalized path already exists"
 	}
-	return []Operation{{Op: "move", From: f.Pointer, Path: "/paths/" + EscapeToken(value)}}, ""
+	return []Operation{{Op: "move", From: f.Pointer, Path: target}}, ""
 }
 
 var reviewedTemplateVariable = regexp.MustCompile(`\{([^{}]+)\}`)
 
-func reviewedPropertyRename(root *yaml.Node, nodes map[string]*yaml.Node, f Finding) ([]Operation, string) {
+func reviewedPropertyRename(document *reviewIndex, f Finding) ([]Operation, string) {
 	parts, _ := tokens(f.Pointer)
 	if len(parts) < 2 || parts[len(parts)-2] != "properties" {
 		return nil, "schema property source required"
 	}
-	// A rename follows references to find what else is written in the old name, so each must lead somewhere in
-	// this document. AsyncAPI keeps its data in places the migration does not read yet.
-	for path, node := range nodes {
-		referenced, _ := tokens(path)
-		if len(referenced) == 0 || node.Kind != yaml.ScalarNode || node.Value == "" || renameDataPath(referenced) {
-			continue
-		}
-		switch referenced[len(referenced)-1] {
-		case "$dynamicRef", "$recursiveRef":
-			return nil, renameNeedsLocalReferences
-		case "$ref":
-			pointer, err := url.PathUnescape(strings.TrimPrefix(node.Value, "#"))
-			if !strings.HasPrefix(node.Value, "#") || err != nil || nodes[pointer] == nil {
-				return nil, renameNeedsLocalReferences
-			}
-			if field(root, "asyncapi") != nil {
-				return nil, renameNeedsOpenAPI
-			}
-		}
+	renames := document.propertyRenames()
+	if renames.blocked != "" {
+		return nil, renames.blocked
 	}
 	old := parts[len(parts)-1]
 	words, ok := reviewedNameWords(old)
@@ -1172,7 +1127,7 @@ func reviewedPropertyRename(root *yaml.Node, nodes map[string]*yaml.Node, f Find
 		return nil, "property has no supported camel-case conversion"
 	}
 	parentPath := f.Pointer[:strings.LastIndex(f.Pointer, "/")]
-	return reviewedCoordinatedRename(root, nodes, parentPath[:strings.LastIndex(parentPath, "/")], old, value)
+	return renames.rename(parentPath[:strings.LastIndex(parentPath, "/")], old, value)
 }
 
 func reviewedHTTPMethod(value string) bool {
@@ -1200,13 +1155,16 @@ func reviewedDataPath(parts []string) bool {
 
 func reviewedStructuralDuplicates(nodes map[string]*yaml.Node, f Finding) ([]Operation, string) {
 	var candidates []string
-	for path, node := range nodes {
-		if node.Kind != yaml.SequenceNode || !strings.HasSuffix(path, "/required") && !strings.HasSuffix(path, "/enum") {
-			continue
-		}
-		if path == f.Pointer || path == f.Pointer+"/required" || path == f.Pointer+"/enum" || strings.HasPrefix(f.Pointer, path+"/") {
+	consider := func(path string) {
+		if node := nodes[path]; node != nil && node.Kind == yaml.SequenceNode && (strings.HasSuffix(path, "/required") || strings.HasSuffix(path, "/enum")) {
 			candidates = append(candidates, path)
 		}
+	}
+	// The sequence is in the place of the diagnostic, around it, or directly below it.
+	consider(f.Pointer + "/required")
+	consider(f.Pointer + "/enum")
+	for path := f.Pointer; path != ""; path = path[:strings.LastIndexByte(path, '/')] {
+		consider(path)
 	}
 	sort.Strings(candidates)
 	var ops []Operation
@@ -1332,34 +1290,19 @@ func reviewedPathOrder(root *yaml.Node) ([]Operation, string) {
 	return []Operation{{Op: "replace", Path: "/paths", Value: value.Bytes()}}, ""
 }
 
-func reviewedArazzoIdentifier(nodes map[string]*yaml.Node, f Finding) ([]Operation, string) {
+func reviewedArazzoIdentifier(document *reviewIndex, f Finding) ([]Operation, string) {
 	parts, _ := tokens(f.Pointer)
-	value := nodes[f.Pointer]
+	value := document.nodes[f.Pointer]
 	workflowID := len(parts) == 3 && parts[0] == "workflows" && parts[2] == "workflowId"
 	stepID := len(parts) == 5 && parts[0] == "workflows" && parts[2] == "steps" && parts[4] == "stepId"
 	if (!workflowID && !stepID) || value == nil || value.Tag != "!!str" || value.Value == "" {
 		return nil, "only local workflow and step identifiers have a naming proposal"
 	}
-	ids := map[string]bool{}
-	hasExpression := false
-	for path, node := range nodes {
-		if strings.Contains(path, "/dependsOn") {
-			return nil, "workflow dependencies require a coordinated naming migration"
-		}
-		if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
-			continue
-		}
-		ps, _ := tokens(path)
-		definition := len(ps) == 3 && ps[0] == "workflows" && ps[2] == "workflowId" || len(ps) == 5 && ps[0] == "workflows" && ps[2] == "steps" && ps[4] == "stepId"
-		if definition {
-			ids[node.Value] = true
-			continue
-		}
-		if strings.Contains(node.Value, "$") || strings.HasSuffix(path, "/workflowId") || strings.HasSuffix(path, "/stepId") {
-			hasExpression = true
-		}
+	identifiers := document.arazzoIdentifiers()
+	if identifiers.dependencies {
+		return nil, "workflow dependencies require a coordinated naming migration"
 	}
-	if hasExpression {
+	if identifiers.expressions {
 		return nil, "workflow expressions or references require a coordinated naming migration"
 	}
 	replacement := reviewedIdentifier(value.Value)
@@ -1377,7 +1320,7 @@ func reviewedArazzoIdentifier(nodes map[string]*yaml.Node, f Finding) ([]Operati
 		replacement += "_" + parts[len(parts)-2]
 	}
 	base := replacement
-	for i := 2; ids[replacement]; i++ {
+	for i := 2; identifiers.defined[replacement]; i++ {
 		replacement = base + "_" + strconv.Itoa(i)
 	}
 	b, _ := json.Marshal(replacement)

@@ -1,0 +1,120 @@
+openapi: 3.1.0
+info:
+  title: Campsite Reservations
+  description: Reserve a pitch at a campsite.
+  version: 1.0.0
+  contact:
+    name: Campsite Support
+    url: https://example.com/support
+    email: support@example.com
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: https://api.example.com
+    description: Production
+
+security:
+  - OAuth2:
+      - read
+
+tags:
+  - name: Reservations
+    description: Reserve and manage pitches.
+
+paths:
+  /reservations:
+    post:
+      operationId: create-reservation
+      summary: Create a reservation
+      description: A reservation holds a pitch until it is paid for.
+      tags:
+        - Reservations
+      security:
+        - OAuth2:
+            - write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Reservation'
+          application/xml:
+            schema:
+              $ref: '#/components/schemas/Reservation'
+      responses:
+        '201':
+          description: Reservation made
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Reservation'
+                  - properties:
+                      links:
+                        $ref: '#/components/schemas/Links'
+
+              example:
+                id: 0b9f6c1e-5a0e-4f0b-9a57-2f1c7c0d9a11
+                pitch_id: 7d3a2a40-93f4-4a55-8d0e-6b1f0f3f5c22
+                guest_name: Sam Reed
+                needs_power: true
+                brings_tent: true
+                links:
+                  self: https://api.example.com/reservations/0b9f6c1e-5a0e-4f0b-9a57-2f1c7c0d9a11
+            application/xml:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Reservation'
+                  - properties:
+                      links:
+                        $ref: '#/components/schemas/Links'
+components:
+  securitySchemes:
+    OAuth2:
+      type: oauth2
+      description: OAuth 2.0 authorization code flow.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://example.com/oauth/authorize
+          tokenUrl: https://example.com/oauth/token
+          scopes:
+            read: Read access
+            write: Write access
+  schemas:
+    Links:
+      type: object
+      properties:
+        self:
+          type: string
+          format: uri
+    Reservation:
+      type: object
+      xml:
+        name: reservation
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identifier of the reservation
+          readOnly: true
+          examples:
+            - 0b9f6c1e-5a0e-4f0b-9a57-2f1c7c0d9a11
+        pitch_id:
+          type: string
+          format: uuid
+          description: Identifier of the reserved pitch
+          examples:
+            - 7d3a2a40-93f4-4a55-8d0e-6b1f0f3f5c22
+        guest_name:
+          type: string
+          description: Name of the guest
+          examples:
+            - Sam Reed
+        needs_power:
+          type: boolean
+          description: Whether the pitch must have an electric hook-up.
+        brings_tent:
+          type: boolean
+          description: Whether the guest pitches a tent.

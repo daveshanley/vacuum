@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,8 +18,6 @@ import (
 	"github.com/daveshanley/vacuum/plugin/javascript/eventloop/fetch"
 	vacuumUtils "github.com/daveshanley/vacuum/utils"
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/console"
-	"github.com/dop251/goja_nodejs/require"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi/index"
@@ -41,6 +40,7 @@ type JSEnabledRuleFunction interface {
 type JSRuleFunction struct {
 	ruleName      string
 	script        string
+	folder        string // where require loads files from; empty for no files
 	scriptParsed  bool
 	runtime       *goja.Runtime
 	coreFunctions map[string]interface{}
@@ -66,6 +66,16 @@ func (j *JSRuleFunction) getTimeout(ruleContext model.RuleFunctionContext) time.
 	return DefaultRuleTimeout
 }
 
+// invocationContext bounds one invocation by the function's timeout, and ends it
+// with the rule that called it.
+func (j *JSRuleFunction) invocationContext(ruleContext model.RuleFunctionContext) (context.Context, context.CancelFunc) {
+	parent := ruleContext.ExecutionContext
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, j.getTimeout(ruleContext))
+}
+
 // createErrorResult creates a single error result with the given message
 func (j *JSRuleFunction) createErrorResult(message string, node *yaml.Node, ruleContext model.RuleFunctionContext) []model.RuleFunctionResult {
 	if ruleContext.ReportError != nil {
@@ -87,6 +97,7 @@ func (j *JSRuleFunction) createErrorResult(message string, node *yaml.Node, rule
 func populateJSResultDefaults(result *model.RuleFunctionResult, node *yaml.Node, origin *index.NodeOrigin, ruleContext model.RuleFunctionContext) {
 	result.StartNode = node
 	result.EndNode = node
+	result.RepairNode = nil // A core function that was called from the script sets this to its copy of the input.
 	result.Origin = origin
 	result.Range = reports.Range{
 		Start: reports.RangeItem{
@@ -101,6 +112,10 @@ func populateJSResultDefaults(result *model.RuleFunctionResult, node *yaml.Node,
 	path, fromRuleGiven := jsResultPathOrDefault(result.Path, ruleContext.Given)
 	result.Path = path
 	result.PathFromRuleGiven = fromRuleGiven
+	result.NamedPath = ""
+	if !fromRuleGiven {
+		result.NamedPath = path
+	}
 	result.Rule = ruleContext.Rule
 }
 
@@ -117,13 +132,26 @@ type batchNodeInfo struct {
 	origin *index.NodeOrigin
 }
 
+// NewJSRuleFunction creates a function from a script. The script cannot load files;
+// see NewJSRuleFunctionInFolder.
 func NewJSRuleFunction(ruleName, script string) JSEnabledRuleFunction {
-	rt := BuildVM()
+	return NewJSRuleFunctionInFolder(ruleName, script, "")
+}
 
+// NewJSRuleFunctionInFolder creates a function whose script can also use require to
+// load .js and .json files from folder and the folders inside it.
+func NewJSRuleFunctionInFolder(ruleName, script, folder string) JSEnabledRuleFunction {
+	if folder != "" {
+		// A later change of working directory must not move the folder.
+		if absolute, err := filepath.Abs(folder); err == nil {
+			folder = absolute
+		}
+	}
 	return &JSRuleFunction{
 		ruleName: ruleName,
 		script:   script,
-		runtime:  rt,
+		folder:   folder,
+		runtime:  buildVM(folder),
 	}
 }
 
@@ -153,22 +181,22 @@ func (j *JSRuleFunction) GetCategory() string {
 	return model.FunctionCategoryCustomJS
 }
 
-// runMetadata runs while j.l is held. Join a fired timer before clearing its
-// interrupt so it cannot interrupt a later metadata call on the same runtime.
+// runMetadata runs while j.l is held.
 func (j *JSRuleFunction) runMetadata(run func() error) error {
 	timeout := j.getTimeout(model.RuleFunctionContext{})
-	finished := make(chan struct{})
-	timer := time.AfterFunc(timeout, func() {
-		j.runtime.Interrupt(fmt.Errorf("JavaScript metadata timed out after %s: %w", timeout, context.DeadlineExceeded))
-		close(finished)
-	})
-	defer func() {
-		if !timer.Stop() {
-			<-finished
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := eventloop.Interruptible(ctx, j.runtime, func() error {
+		if err := run(); err != nil {
+			// A thrown object's own toString supplies the text, so read it here.
+			return fmt.Errorf("%w", err)
 		}
-		j.runtime.ClearInterrupt()
-	}()
-	return run()
+		return nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("JavaScript metadata timed out after %s: %w", timeout, err)
+	}
+	return err
 }
 
 func (j *JSRuleFunction) GetSchema() model.RuleFunctionSchema {
@@ -240,7 +268,7 @@ func (j *JSRuleFunction) RunRule(nodes []*yaml.Node, ruleContext model.RuleFunct
 	// per-node invocation (default behavior)
 	// each rule needs its own runtime because these functions may run concurrently.
 	// the same runtime would become polluted with a shared state.
-	rt := BuildVM()
+	rt := buildVM(j.folder)
 
 	loop := eventloop.New(rt)
 
@@ -254,79 +282,73 @@ func (j *JSRuleFunction) RunRule(nodes []*yaml.Node, ruleContext model.RuleFunct
 	fetchModule.Register()
 
 	var results []model.RuleFunctionResult
-	var runtimeErr error
-
 	for _, node := range nodes {
-		// create a fresh timeout for each node - prevents cumulative timeout across all nodes
-		ctx, cancel := context.WithTimeout(context.Background(), j.getTimeout(ruleContext))
+		functionResults, err := j.runNode(rt, loop, node, ruleContext)
+		if err != nil {
+			return j.createErrorResult(err.Error(), node, ruleContext)
+		}
+		results = append(results, functionResults...)
+	}
+	return results
+}
 
+// runNode runs the script and its runRule function for one node. Each node gets a
+// fresh timeout, which prevents a cumulative timeout across all nodes. Everything
+// that can reach JavaScript is inside it: the script's top level, setters and
+// getters on its globals, runRule, and reading the results.
+func (j *JSRuleFunction) runNode(rt *goja.Runtime, loop *eventloop.EventLoop, node *yaml.Node, ruleContext model.RuleFunctionContext) ([]model.RuleFunctionResult, error) {
+	ctx, cancel := j.invocationContext(ruleContext)
+	defer cancel()
+
+	var results []model.RuleFunctionResult
+	err := eventloop.Interruptible(ctx, rt, func() error {
 		enc := decodeNodeForJS(node)
 
-		runtimeErr = rt.Set("context", ruleContext)
-		if runtimeErr != nil {
-			cancel()
-			return j.createErrorResult(
-				fmt.Sprintf("Unable to set context in JavaScript function: '%s': %s", j.ruleName, runtimeErr.Error()),
-				node, ruleContext)
+		if err := rt.Set("context", ruleContext); err != nil {
+			return fmt.Errorf("Unable to set context in JavaScript function: '%s': %w", j.ruleName, err)
 		}
 
-		_, runtimeErr = rt.RunString(j.script)
+		// A script can throw and still define runRule, so only a stopped script ends here.
+		_, _ = rt.RunString(j.script)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 
 		for name, function := range j.coreFunctions {
-			if coreErr := rt.Set(fmt.Sprintf("vacuum_%s", name), function); coreErr != nil {
-				cancel()
-				return j.createErrorResult(
-					fmt.Sprintf("Unable to set core vacuum function '%s': '%s': %s", name, j.ruleName, coreErr.Error()),
-					node, ruleContext)
+			if err := rt.Set(fmt.Sprintf("vacuum_%s", name), function); err != nil {
+				return fmt.Errorf("Unable to set core vacuum function '%s': '%s': %w", name, j.ruleName, err)
 			}
 		}
 
 		runRuleFn, ok := goja.AssertFunction(rt.Get("runRule"))
 		if !ok {
-			cancel()
-			return j.createErrorResult(
-				fmt.Sprintf("'runRule' is not defined as a JavaScript function: '%s'", j.ruleName),
-				node, ruleContext)
+			return fmt.Errorf("'runRule' is not defined as a JavaScript function: '%s'", j.ruleName)
 		}
 
 		runtimeValue := rt.ToValue(enc)
 		if ruleContext.MissingValue {
 			runtimeValue = goja.Undefined()
 		}
-		ruleOutput, rErr := loop.Run(ctx, func(vm *goja.Runtime) (goja.Value, error) {
+		ruleOutput, err := loop.Run(ctx, func(vm *goja.Runtime) (goja.Value, error) {
 			return runRuleFn(goja.Undefined(), runtimeValue)
 		})
-
-		if rErr != nil {
-			cancel()
-			if errors.Is(rErr, context.DeadlineExceeded) {
-				return j.createErrorResult(
-					fmt.Sprintf("JavaScript function '%s' timed out after %v", j.ruleName, j.getTimeout(ruleContext)),
-					node, ruleContext)
-			}
+		if err != nil {
 			var jsErr *goja.Exception
-			if errors.As(rErr, &jsErr) {
-				return j.createErrorResult(
-					fmt.Sprintf("Unable to execute JavaScript function: '%s': %s", j.ruleName, jsErr.Value().String()),
-					node, ruleContext)
+			if errors.As(err, &jsErr) {
+				return fmt.Errorf("Unable to execute JavaScript function: '%s': %s", j.ruleName, jsErr.Value().String())
 			}
-			return j.createErrorResult(
-				fmt.Sprintf("JavaScript function '%s' failed: %s", j.ruleName, rErr.Error()),
-				node, ruleContext)
+			return fmt.Errorf("JavaScript function '%s' failed: %w", j.ruleName, err)
 		}
 
-		functionResults, extractErr := j.extractResults(ruleOutput, node, ruleContext)
-		if extractErr != nil {
-			cancel()
-			return j.createErrorResult(
-				fmt.Sprintf("Unable to extract results from JavaScript function: '%s': %s", j.ruleName, extractErr.Error()),
-				node, ruleContext)
+		if results, err = j.extractResults(ruleOutput, node, ruleContext); err != nil {
+			return fmt.Errorf("Unable to extract results from JavaScript function: '%s': %w", j.ruleName, err)
 		}
-
-		results = append(results, functionResults...)
-		cancel() // clean up context after each successful iteration
+		return nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("JavaScript function '%s' timed out after %v", j.ruleName, j.getTimeout(ruleContext))
 	}
-	return results
+	return results, err
 }
 
 // extractResults handles both synchronous values and Promise results
@@ -355,7 +377,7 @@ func (j *JSRuleFunction) runBatch(nodes []*yaml.Node, ruleContext model.RuleFunc
 		return nil
 	}
 
-	rt := BuildVM()
+	rt := buildVM(j.folder)
 	loop := eventloop.New(rt)
 
 	// register fetch
@@ -367,7 +389,7 @@ func (j *JSRuleFunction) runBatch(nodes []*yaml.Node, ruleContext model.RuleFunc
 	}
 	fetchModule.Register()
 
-	ctx, cancel := context.WithTimeout(context.Background(), j.getTimeout(ruleContext))
+	ctx, cancel := j.invocationContext(ruleContext)
 	defer cancel()
 
 	// build batch input with tracking for result mapping
@@ -390,71 +412,62 @@ func (j *JSRuleFunction) runBatch(nodes []*yaml.Node, ruleContext model.RuleFunc
 		})
 	}
 
-	// setup runtime and get runRule function
-	if err := rt.Set("context", ruleContext); err != nil {
-		return j.createErrorResult(
-			fmt.Sprintf("Unable to set context in batch: %s", err.Error()),
-			nodes[0], ruleContext)
-	}
-
-	if _, err := rt.RunString(j.script); err != nil {
-		return j.createErrorResult(
-			fmt.Sprintf("Unable to run script in batch: %s", err.Error()),
-			nodes[0], ruleContext)
-	}
-
-	for name, function := range j.coreFunctions {
-		if coreErr := rt.Set(fmt.Sprintf("vacuum_%s", name), function); coreErr != nil {
-			return j.createErrorResult(
-				fmt.Sprintf("Unable to set core vacuum function '%s': '%s': %s", name, j.ruleName, coreErr.Error()),
-				nodes[0], ruleContext)
+	// Everything that can reach JavaScript stops at the deadline, as in runNode.
+	var exported any
+	err := eventloop.Interruptible(ctx, rt, func() error {
+		// setup runtime and get runRule function
+		if err := rt.Set("context", ruleContext); err != nil {
+			return fmt.Errorf("Unable to set context in batch: %w", err)
 		}
-	}
 
-	runRuleFn, ok := goja.AssertFunction(rt.Get("runRule"))
-	if !ok {
-		return j.createErrorResult(
-			"'runRule' is not defined as a JavaScript function",
-			nodes[0], ruleContext)
-	}
+		if _, err := rt.RunString(j.script); err != nil {
+			return fmt.Errorf("Unable to run script in batch: %w", err)
+		}
 
-	// single invocation with all inputs
-	runtimeValue := rt.ToValue(batchInputs)
-	ruleOutput, rErr := loop.Run(ctx, func(vm *goja.Runtime) (goja.Value, error) {
-		return runRuleFn(goja.Undefined(), runtimeValue)
+		for name, function := range j.coreFunctions {
+			if err := rt.Set(fmt.Sprintf("vacuum_%s", name), function); err != nil {
+				return fmt.Errorf("Unable to set core vacuum function '%s': '%s': %w", name, j.ruleName, err)
+			}
+		}
+
+		runRuleFn, ok := goja.AssertFunction(rt.Get("runRule"))
+		if !ok {
+			return errors.New("'runRule' is not defined as a JavaScript function")
+		}
+
+		// single invocation with all inputs
+		runtimeValue := rt.ToValue(batchInputs)
+		ruleOutput, err := loop.Run(ctx, func(vm *goja.Runtime) (goja.Value, error) {
+			return runRuleFn(goja.Undefined(), runtimeValue)
+		})
+		if err != nil {
+			return fmt.Errorf("Batch function failed: %w", err)
+		}
+
+		// extract the value, handling Promises
+		if exported, err = eventloop.ExtractPromiseValue(ruleOutput); err != nil {
+			return fmt.Errorf("Failed to extract batch results: %w", err)
+		}
+		return nil
 	})
-
-	if rErr != nil {
-		if errors.Is(rErr, context.DeadlineExceeded) {
-			return j.createErrorResult(
-				fmt.Sprintf("Batch function timed out after %v", j.getTimeout(ruleContext)),
-				nodes[0], ruleContext)
-		}
-		return j.createErrorResult(
-			fmt.Sprintf("Batch function failed: %s", rErr.Error()),
-			nodes[0], ruleContext)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("Batch function timed out after %v", j.getTimeout(ruleContext))
 	}
-
-	return j.extractBatchResults(ruleOutput, nodeInfos, ruleContext)
+	if err != nil {
+		return j.createErrorResult(err.Error(), nodes[0], ruleContext)
+	}
+	return j.batchResults(exported, nodeInfos, ruleContext)
 }
 
-// extractBatchResults handles batch mode results with deterministic `input.index` matching.
+// batchResults handles exported batch mode results with deterministic `input.index` matching.
 // Batch mode requires each result to include the original input object for node mapping.
-func (j *JSRuleFunction) extractBatchResults(
-	value goja.Value,
+func (j *JSRuleFunction) batchResults(
+	exported any,
 	nodeInfos []batchNodeInfo,
 	ruleContext model.RuleFunctionContext,
 ) []model.RuleFunctionResult {
 	if len(nodeInfos) == 0 {
 		return nil
-	}
-
-	// extract the value, handling Promises
-	exported, err := eventloop.ExtractPromiseValue(value)
-	if err != nil {
-		return j.createErrorResult(
-			fmt.Sprintf("Failed to extract batch results: %s", err.Error()),
-			nodeInfos[0].node, ruleContext)
 	}
 
 	// results should be an array of objects with {message, input, ...}
@@ -516,14 +529,4 @@ func decodeNodeForJS(node *yaml.Node) interface{} {
 	var decoded interface{}
 	_ = node.Decode(&decoded)
 	return decoded
-}
-
-// BuildVM returns a new goja runtime, a VM if you will.
-func BuildVM() *goja.Runtime {
-	rt := goja.New()
-	rt.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
-	reg := new(require.Registry)
-	reg.Enable(rt)
-	console.Enable(rt)
-	return rt
 }

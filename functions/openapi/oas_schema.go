@@ -336,7 +336,7 @@ func (os OASSchema) RunRule(nodes []*yaml.Node, context model.RuleFunctionContex
 	if version >= 3 && version < 3.1 {
 		nameResults := checkComponentNames(validationInfo.RootNode, context.Rule)
 		for i := range nameResults {
-			addResultToModelByLine(&nameResults[i], context.DrDocument, nameResults[i].StartNode.Line)
+			addResultToModel(&nameResults[i], context.DrDocument)
 		}
 		results = append(results, nameResults...)
 	}
@@ -360,7 +360,7 @@ func (os OASSchema) RunRule(nodes []*yaml.Node, context model.RuleFunctionContex
 		}
 		seenResults[hash] = struct{}{}
 		results = append(results, res)
-		addResultToModelByLine(&res, context.DrDocument, res.StartNode.Line)
+		addResultToModel(&res, context.DrDocument)
 	}
 	for _, validationError := range validationErrors {
 		if len(validationError.SchemaValidationErrors) == 0 {
@@ -397,22 +397,25 @@ func (os OASSchema) RunRule(nodes []*yaml.Node, context model.RuleFunctionContex
 	return results
 }
 
-type modelByLineLocator interface {
-	LocateModelByLine(line int) ([]v3.Foundational, error)
+type modelLocator interface {
+	LocateModel(node *yaml.Node) ([]v3.Foundational, error)
 }
 
-func addResultToModelByLine(result *model.RuleFunctionResult, locator modelByLineLocator, line int) {
-	if result == nil || locator == nil {
+// addResultToModel attaches a result to the model it starts at. It asks by node, not by line: a contract can be
+// written on one line, with every model on it.
+func addResultToModel(result *model.RuleFunctionResult, locator modelLocator) {
+	if result == nil || result.StartNode == nil || locator == nil {
 		return
 	}
-	if line < 1 {
-		line = 1
+	node := result.StartNode
+	if node.Line < 1 {
+		node = &yaml.Node{Line: 1, Column: node.Column}
 	}
-	modelByLine, err := locator.LocateModelByLine(line)
-	if err != nil || len(modelByLine) == 0 {
+	located, err := locator.LocateModel(node)
+	if err != nil || len(located) == 0 {
 		return
 	}
-	if arr, ok := modelByLine[0].(v3.AcceptsRuleResults); ok {
+	if arr, ok := located[0].(v3.AcceptsRuleResults); ok {
 		arr.AddRuleFunctionResult(v3.ConvertRuleResult(result))
 	}
 }

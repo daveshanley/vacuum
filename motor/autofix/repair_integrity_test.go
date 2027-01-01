@@ -110,9 +110,65 @@ func TestRepairExternalSourceDescriptions(t *testing.T) {
 		{`null`, true}, {`{}`, true}, {`""`, true}, {`false`, true},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			require.Equal(t, tc.external, externalRepairBytes([]byte(`{"sourceDescriptions":`+tc.value+`}`)))
+			require.Equal(t, tc.external, externalRepairBytes([]byte(`{"sourceDescriptions":`+tc.value+`}`), false))
 		})
 	}
+}
+
+func TestRepairExtensionReferencesAreInputsOnlyWhenExtracted(t *testing.T) {
+	// Lint leaves a reference beneath an extension alone unless it is told to
+	// extract them, so it is authored data and cannot change a repair's result.
+	beneath := []byte(`{"x-topics":[{"content":{"$ref":"./docs/guide.md"}}],"info":{"x-logo":{"$ref":"logo.yaml"}}}`)
+	require.False(t, externalRepairBytes(beneath, false))
+	require.True(t, externalRepairBytes(beneath, true))
+	// A reference outside any extension always leaves the document.
+	beside := []byte(`{"x-topics":[],"components":{"schemas":{"A":{"$ref":"a.yaml"}}}}`)
+	require.True(t, externalRepairBytes(beside, false))
+	require.False(t, externalRepairBytes([]byte(`{"x-topics":[],"components":{"schemas":{"A":{"$ref":"#/components/schemas/B"}}}}`), false))
+	// A repair cannot be read at all when the document does not parse.
+	require.True(t, externalRepairBytes([]byte(`{`), false))
+}
+
+// Lint reads the reference of a component, property or header whose name starts
+// with x-, so it is an input like any other.
+func TestRepairReferencesOfNamesThatLookLikeExtensionsAreInputs(t *testing.T) {
+	for _, external := range []string{
+		`{"components":{"parameters":{"x-tenant":{"$ref":"common.yaml"}}}}`,
+		`{"components":{"responses":{"x-error":{"$ref":"common.yaml"}}}}`,
+		`{"components":{"schemas":{"x-a":{"properties":{"x-b":{"$ref":"common.yaml"}}}}}}`,
+		`{"components":{"schemas":{"A":{"properties":{"properties":{"properties":{"x-b":{"$ref":"common.yaml"}}}}}}}}`,
+		`{"paths":{"/a":{"get":{"responses":{"200":{"headers":{"x-request-id":{"$ref":"common.yaml"}}}}}}}}`,
+		`{"swagger":"2.0","responses":{"x-error":{"$ref":"common.yaml"}}}`,
+		`{"definitions":{"x-a":{"$ref":"common.yaml"}}}`,
+	} {
+		require.True(t, externalRepairBytes([]byte(external), false), external)
+	}
+	for _, extension := range []string{
+		`{"paths":{"x-notes":{"$ref":"common.yaml"}}}`,
+		`{"paths":{"/a":{"x-notes":{"$ref":"common.yaml"},"get":{"responses":{"x-notes":{"$ref":"common.yaml"}}}}}}`,
+		`{"components":{"x-notes":{"$ref":"common.yaml"},"schemas":{"A":{"x-notes":{"$ref":"common.yaml"}}}}}`,
+		`{"components":{"schemas":{"A":{"properties":{"properties":{"x-notes":{"$ref":"common.yaml"}}}}}}}`,
+	} {
+		require.False(t, externalRepairBytes([]byte(extension), false), extension)
+		require.True(t, externalRepairBytes([]byte(extension), true), extension)
+	}
+}
+
+func TestFixReviewRepairsADocumentWithAnExtensionReference(t *testing.T) {
+	source := []byte(`{"openapi":"3.0.3","info":{"title":"Test","version":"1"},"x-topics":[{"title":"Guide","content":{"$ref":"./docs/guide.md"}}],"paths":{"/a":{"get":{"responses":{"200":{"description":"<script>"}}}}}}`)
+	rule := rulesets.GetAllBuiltInRules()["no-script-tags-in-markdown"]
+	execution := &motor.RuleSetExecution{Spec: source, SpecFileName: "extension.json", SilenceLogs: true, RuleSet: &rulesets.RuleSet{Rules: map[string]*model.Rule{rule.Id: rule}}}
+	review, err := NewFixReview(execution, nil)
+	require.NoError(t, err)
+	defer review.Close()
+	options := review.Options()
+	require.Len(t, options, 1)
+	require.True(t, options[0].Available, options[0].Reason)
+	preview, err := review.Preview([]FixChoice{{Index: options[0].Index}})
+	require.NoError(t, err)
+	defer preview.Close()
+	require.Equal(t, 1, preview.Fixed)
+	require.Contains(t, string(preview.Candidate), `"$ref":"./docs/guide.md"`)
 }
 
 func TestRepairIntegrityOperationLinks(t *testing.T) {
